@@ -81,6 +81,9 @@ class V2boardUpdate extends Command
         if (\Artisan::call('migrate', ['--path' => 'database/migrations/2026_10_17_000001_backfill_v2node_ingress_names.php', '--force' => true]) !== 0) {
             throw new \RuntimeException(\Artisan::output());
         }
+        if (\Artisan::call('migrate', ['--path' => 'database/migrations/2026_12_05_000001_add_smartroute_probe_review.php', '--force' => true]) !== 0) {
+            throw new \RuntimeException(\Artisan::output());
+        }
         \Artisan::call('horizon:terminate');
         $this->info('更新完毕，已通知 Horizon 退出，请确认进程守护已重新拉起队列服务。');
     }

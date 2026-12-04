@@ -5,11 +5,14 @@ declare(strict_types=1);
 namespace App\Services\SmartRoute;
 
 use App\Models\SmartRoute\SrBehaviorDailyAgg;
+use App\Models\SmartRoute\SrClientSession;
 use App\Models\SmartRoute\SrDeviceProfile;
+use App\Models\SmartRoute\SrTelemetryEvent;
 use App\Models\SmartRoute\SrTrustProfile;
 use App\Models\SmartRoute\SrAuditLog;
 use App\Services\SmartRoute\Enums\TrustLevel;
 use App\Services\SmartRoute\Enums\ExposureTier;
+use Illuminate\Support\Facades\DB;
 
 /**
  * 行为信任评分器
@@ -22,13 +25,22 @@ final class BehaviorTrustScorer
      */
     public function evaluate(int $userId, string $deviceId): array
     {
+        $device = SrDeviceProfile::where('user_id', $userId)->where('device_id', $deviceId)->first();
+        return $this->evaluateDevice($userId, $deviceId, $device);
+    }
+
+    private function evaluateDevice(int $userId, string $deviceId, ?SrDeviceProfile $device): array
+    {
         $cfg = config('smartroute', []);
         $reasons = [];
+
+        if ($device && (int)$device->manual_ban_until > time()) {
+            return $this->currentDecision($device, 'manual_ban_active');
+        }
 
         // ===== 蜂窝直通模式：开启后蜂窝网络用户直接给最高层 =====
         $bypassCfg = $cfg['cellular_bypass'] ?? [];
         if ((int)($bypassCfg['enabled'] ?? 0)) {
-            $device = SrDeviceProfile::where('device_id', $deviceId)->first();
             if ($device && $device->last_network_type === 'cellular' && $device->trust_level !== 'blacklisted') {
                 $bypassTier = $bypassCfg['bypass_tier'] ?? ExposureTier::DOMESTIC_SENSITIVE;
                 $reasons[] = 'cellular_bypass_enabled';
@@ -77,9 +89,6 @@ final class BehaviorTrustScorer
         $piMinutes = $aggPi->sum('stable_connected_minutes');
         $piMb = ($aggPi->sum('effective_bytes_down') + $aggPi->sum('effective_bytes_up')) / (1024 * 1024);
         $piDest = $aggPi->max('distinct_destinations_daily') ?? 0;
-        $piProbeOnly = $aggPi->sum('probe_only_session_count');
-        $piAvgBurst = $aggPi->count() > 0 ? $aggPi->avg('burstiness_ratio') : 0;
-        $piAvgProbe = $aggPi->count() > 0 ? $aggPi->avg('probe_without_connect_ratio') : 0;
 
         // ===== domestic_limited 窗口聚合 =====
         $dlActiveDays = $this->activeDayCount($aggDl);
@@ -100,14 +109,24 @@ final class BehaviorTrustScorer
         // ===== 第五条：只刷测试不连接 → blacklisted =====
         $downCfg = $cfg['downgrade'] ?? [];
         $probeAnomalyThreshold = (float)($downCfg['probe_anomaly_threshold'] ?? 0.8);
-        if ($piAvgProbe > $probeAnomalyThreshold && $piProbeOnly >= 5) {
-            $reasons[] = 'probe_only_anomaly: ratio=' . round($piAvgProbe, 2);
-            return [
-                'behavior_score' => 0,
-                'trust_level' => TrustLevel::BLACKLISTED,
-                'exposure_tier' => ExposureTier::INTL_ONLY,
-                'reasons' => $reasons,
-            ];
+        // 日汇总只用于初筛。账号历史中的其他设备、已复核的旧记录均不能作为拉黑依据。
+        $reviewedAt = (int)($device->probe_reviewed_at ?? 0);
+        $days = in_array($dataScope, ['account_history', 'device_history'], true)
+            ? $this->historyScanDays($maxWindowDays) : $piDays;
+        // ResetSmartRouteLogs 在 14 天后清理连接事件。证据过期后不得反推为未连接。
+        $since = max(strtotime("today -{$days} days"), strtotime('-14 days'), $reviewedAt + 1);
+        $candidate = $aggPi->where('device_id', $deviceId)->where('date', '>=', date('Y-m-d', $since));
+        if ($candidate->sum('probe_only_session_count') >= 5) {
+            $ratio = $this->confirmedProbeRatio($userId, $deviceId, $since, $reviewedAt);
+            if ($ratio !== null && $ratio > $probeAnomalyThreshold) {
+                $reasons[] = 'probe_only_anomaly: ratio=' . round($ratio, 4);
+                return [
+                    'behavior_score' => 0,
+                    'trust_level' => TrustLevel::BLACKLISTED,
+                    'exposure_tier' => ExposureTier::INTL_ONLY,
+                    'reasons' => $reasons,
+                ];
+            }
         }
 
         // ===== 快速判断：N 天内不达标直接锁海外 =====
@@ -302,14 +321,86 @@ final class BehaviorTrustScorer
     }
 
     /**
+     * 部分旧客户端采样缺失时也会上报 probe_only。只把有测速记录且无使用证据的短会话
+     * 计入分子。其余会话保留在分母，不因此增加稳定会话数或获得额外信任分。
+     */
+    private function confirmedProbeRatio(int $userId, string $deviceId, int $since, int $reviewedAt): ?float
+    {
+        $now = time();
+        $sessions = (new SrClientSession())->getTable();
+        $events = (new SrTelemetryEvent())->getTable();
+
+        $query = DB::table($sessions . ' as s')
+            ->leftJoin($events . ' as e', function ($join) {
+                $join->on('e.session_id', '=', 's.session_id')
+                    ->on('e.device_id', '=', 's.device_id')
+                    ->on('e.user_id', '=', 's.user_id')
+                    ->where('e.event_type', 'connect_success');
+            })
+            ->where('s.user_id', $userId)
+            ->where('s.device_id', $deviceId)
+            ->whereBetween('s.started_at', [$since, $now]);
+
+        if ($reviewedAt > 0) {
+            // 同时检查客户端开始时间与服务端首收时间，排除延迟补报、跨复核时刻和重传。
+            $query->where('s.created_at', '>', $reviewedAt);
+        }
+
+        // 对 session_id 去重，避免重传连接事件放大分母。按会话数计算占比，不平均每日占比。
+        $counts = $query->selectRaw("
+            COUNT(DISTINCT s.session_id) AS total,
+            COUNT(DISTINCT CASE WHEN s.session_type = 'probe_only'
+                AND s.session_id <> '' AND e.session_id IS NULL
+                AND (s.manual_batch_test_count > 0 OR s.manual_single_test_count > 0)
+                AND s.ended_at BETWEEN s.started_at AND ?
+                AND s.ended_at < s.started_at + 120
+                AND s.effective_connected_seconds < 120 AND s.connection_presence_seconds < 120
+                AND s.effective_bytes_up = 0 AND s.effective_bytes_down = 0
+                AND s.bidirectional_active_windows = 0 AND s.distinct_destinations_count = 0
+                THEN s.session_id END) AS probes
+        ", [$now])->first();
+
+        return (int)$counts->probes >= 5 ? (int)$counts->probes / (int)$counts->total : null;
+    }
+
+    private function currentDecision(SrDeviceProfile $device, string $reason): array
+    {
+        return [
+            'behavior_score' => (int)$device->behavior_score,
+            'trust_level' => $device->trust_level,
+            'exposure_tier' => $device->exposure_tier,
+            'reasons' => [$reason],
+        ];
+    }
+
+    /**
      * 评估并更新设备的信任档案
      */
     public function evaluateAndUpdate(int $userId, string $deviceId): array
     {
-        $result = $this->evaluate($userId, $deviceId);
+        $snapshot = SrDeviceProfile::where('user_id', $userId)->where('device_id', $deviceId)->first();
+        $result = $this->evaluateDevice($userId, $deviceId, $snapshot);
+        if (!$snapshot) {
+            return $result;
+        }
 
-        $device = SrDeviceProfile::where('device_id', $deviceId)->first();
-        if ($device) {
+        // 历史统计在事务外完成。写入前锁定原设备并复核管理员决定，避免旧任务覆盖解封。
+        return DB::transaction(function () use ($userId, $deviceId, $snapshot, $result) {
+            $device = SrDeviceProfile::where('id', $snapshot->id)->where('user_id', $userId)
+                ->where('device_id', $deviceId)->lockForUpdate()->first();
+            if (!$device) {
+                return $result;
+            }
+            if ((int)$device->manual_ban_until > time()) {
+                return $this->currentDecision($device, 'manual_ban_active');
+            }
+            if ($device->status !== $snapshot->status
+                || $device->probe_reviewed_at !== $snapshot->probe_reviewed_at
+                || $device->manual_ban_until !== $snapshot->manual_ban_until
+                || $device->trust_level !== $snapshot->trust_level
+                || $device->exposure_tier !== $snapshot->exposure_tier) {
+                return $this->currentDecision($device, 'device_changed_during_evaluation');
+            }
             $oldLevel = $device->trust_level;
             $oldTier = $device->exposure_tier;
 
@@ -339,8 +430,7 @@ final class BehaviorTrustScorer
                     implode('; ', $result['reasons'])
                 );
             }
-        }
-
-        return $result;
+            return $result;
+        }, 3);
     }
 }

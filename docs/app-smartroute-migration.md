@@ -19,6 +19,7 @@ php artisan migrate --path=database/migrations/2026_09_26_000001_add_ingress_pro
 php artisan migrate --path=database/migrations/2026_10_09_000001_add_server_name_to_sr_ingress_map.php --force
 php artisan migrate --path=database/migrations/2026_10_13_000001_restore_v2node.php --force
 php artisan migrate --path=database/migrations/2026_10_17_000001_backfill_v2node_ingress_names.php --force
+php artisan migrate --path=database/migrations/2026_12_05_000001_add_smartroute_probe_review.php --force
 
 php artisan config:clear
 php artisan route:clear
@@ -27,7 +28,11 @@ php artisan config:cache
 php artisan horizon:terminate
 ```
 
-迁移依次补齐 App/SmartRoute、入口探活、入口名称字段、v2node 表及已有 v2node 映射的空名称。Laravel 会跳过已登记执行的迁移；新回填只填写空名称，不覆盖手工名称、入口地址或信任层配置。节点、用户和既有映射均保留；此前已经删除的节点需要从备份恢复。
+迁移依次补齐 App/SmartRoute、入口探活、入口名称字段、v2node 表、已有映射的空名称和设备复核时间。Laravel 会跳过已执行的迁移。既有手工名称、入口地址和信任层配置均保留。此前已经删除的节点需要从备份恢复。
+
+已有 SmartRoute 的站点如果仅升级设备判封规则，先备份，单独执行最后一项迁移，再切换评分器、事件处理和管理后台代码，重启该站点的队列服务。迁移根据管理员审计记录回填有效设备的解封时间与仍有效的手动封禁期限。回滚代码时保留这两个字段，避免丢失管理员决定。
+
+手动解封后，历史会话和实时测速两条规则都只使用复核后发生并收到的新记录作为封禁依据。既有记录保留供审计和普通评分。历史判封只核查本设备最近 14 天以内的原始会话，按会话数计算占比。有连接成功或持续使用证据的会话不计入纯探测次数。管理员手动封禁最长 30 天，可提前解除。入口冷却期和信任等级分开生效。验收时应核对下一次整点评分后的设备状态、信任档案与审计日志。
 
 这是已有 App/SmartRoute 部署的定向升级步骤。此次没有修改 Composer 依赖，无需删除锁文件或执行 `composer update`。不要直接运行旧 `update.sh`：它会硬重置到 `origin/master`，可能覆盖本地补丁或使用错误远端；`v2board:update` 还会重放整份历史 `update.sql`，本次只需上面的定向迁移。
 

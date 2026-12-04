@@ -8,6 +8,7 @@ use App\Models\SmartRoute\SrTelemetryEvent;
 use App\Models\SmartRoute\SrClientSession;
 use App\Models\SmartRoute\SrBehaviorDailyAgg;
 use App\Models\SmartRoute\SrDeviceProfile;
+use App\Models\SmartRoute\SrTrustProfile;
 use App\Models\SmartRoute\SrAuditLog;
 use App\Models\StatUser;
 use Illuminate\Support\Facades\DB;
@@ -18,6 +19,8 @@ use Illuminate\Support\Facades\DB;
  */
 final class TelemetryIngestService
 {
+    private const MANUAL_PROBE_EVENTS = ['manual_batch_latency_test', 'manual_single_latency_test'];
+
     /**
      * 批量写入遥测事件
      */
@@ -67,7 +70,16 @@ final class TelemetryIngestService
 
         if (!empty($rows)) {
             SrTelemetryEvent::insert($rows);
-            $this->checkProbeAnomaly($userId, $deviceId);
+            $latestProbe = null;
+            foreach ($rows as $row) {
+                if (in_array($row['event_type'], self::MANUAL_PROBE_EVENTS, true)
+                    && $row['occurred_at'] >= $now - 3600 && $row['occurred_at'] <= $now) {
+                    $latestProbe = max($latestProbe ?? 0, $row['occurred_at']);
+                }
+            }
+            if ($latestProbe !== null) {
+                $this->checkProbeAnomaly($userId, $deviceId, $latestProbe);
+            }
         }
 
         return ['accepted' => $validated['accepted'], 'rejected' => $validated['rejected']];
@@ -348,43 +360,86 @@ final class TelemetryIngestService
     }
 
     /**
-     * 检查异常探测行为（第五条：不连接只刷测试）
+     * Only new manual tests can trigger a decision. Refreshes, retries, a long-lived
+     * connection and records already reviewed by an admin are not evidence of abuse.
      */
-    public function checkProbeAnomaly(int $userId, string $deviceId): void
+    public function checkProbeAnomaly(int $userId, string $deviceId, ?int $triggerAt = null): void
     {
-        // 最近 1 小时内的延迟测试/更新事件数
-        $since = time() - 3600;
-        $probeCount = SrTelemetryEvent::where('user_id', $userId)
-            ->where('device_id', $deviceId)
-            ->where('occurred_at', '>=', $since)
-            ->whereIn('event_type', ['manual_batch_latency_test', 'manual_single_latency_test', 'node_list_refresh'])
-            ->count();
-
-        // 同时段是否有实际连接
-        $connectCount = SrTelemetryEvent::where('user_id', $userId)
-            ->where('device_id', $deviceId)
-            ->where('occurred_at', '>=', $since)
-            ->whereIn('event_type', ['connect_click', 'connect_success'])
-            ->count();
-
-        // 如果 1 小时内探测 >= 10 次但没有任何连接 → 标记 blacklisted
-        if ($probeCount >= 10 && $connectCount === 0) {
-            $device = SrDeviceProfile::where('device_id', $deviceId)->first();
-            if ($device && $device->trust_level !== 'blacklisted') {
-                $oldLevel = $device->trust_level;
-                $device->trust_level = 'blacklisted';
-                $device->exposure_tier = 'intl_only';
-                $device->save();
-
-                SrAuditLog::log(
-                    'trust.blacklisted',
-                    'device_profile',
-                    $device->id,
-                    ['trust_level' => $oldLevel],
-                    ['trust_level' => 'blacklisted'],
-                    "probe_anomaly: {$probeCount} probes, {$connectCount} connects in 1h"
-                );
-            }
+        $now = time();
+        $snapshot = SrDeviceProfile::where('user_id', $userId)->where('device_id', $deviceId)->first();
+        if (!$snapshot || (int)$snapshot->status !== 1 || $snapshot->trust_level === 'blacklisted') {
+            return;
         }
+        $reviewedAt = (int)$snapshot->probe_reviewed_at;
+        $since = max($now - 3600, $reviewedAt + 1);
+        if ($triggerAt !== null && ($triggerAt < $since || $triggerAt > $now)) {
+            return;
+        }
+
+        $events = SrTelemetryEvent::where('user_id', $userId)->where('device_id', $deviceId);
+        // Retransmissions have the same event time. At most one test per second counts.
+        $probeCount = (clone $events)->whereBetween('occurred_at', [$since, $now])
+            ->where('created_at', '>', $reviewedAt)
+            ->whereIn('event_type', self::MANUAL_PROBE_EVENTS)
+            ->distinct()->count('occurred_at');
+        if ($probeCount < 10) {
+            return;
+        }
+
+        // Recheck the review boundary under the same row lock used by the admin actions.
+        DB::transaction(function () use ($userId, $deviceId, $snapshot, $reviewedAt, $events, $now, $probeCount) {
+            $device = SrDeviceProfile::where('id', $snapshot->id)->where('user_id', $userId)
+                ->where('device_id', $deviceId)->lockForUpdate()->first();
+            if (!$device || (int)$device->status !== 1 || $device->trust_level === 'blacklisted'
+                || (int)$device->probe_reviewed_at !== $reviewedAt
+                || (int)$device->manual_ban_until > time()) {
+                return;
+            }
+
+            // Older records may exonerate a device even if they predate review.
+            $windowStart = $now - 3600;
+            if ((clone $events)->whereBetween('occurred_at', [$windowStart, time()])
+                ->whereIn('event_type', ['connect_click', 'connect_success'])->exists()) {
+                return;
+            }
+            // A successful connection may have started long before the one-hour window.
+            $lastSuccess = (clone $events)->where('event_type', 'connect_success')
+                ->whereBetween('occurred_at', [$now - 14 * 86400, $windowStart])
+                ->orderByDesc('occurred_at')->first(['session_id', 'occurred_at']);
+            if ($lastSuccess && !(clone $events)->where('event_type', 'disconnect')
+                ->where('session_id', $lastSuccess->session_id)
+                ->whereBetween('occurred_at', [(int)$lastSuccess->occurred_at, $windowStart - 1])->exists()) {
+                return;
+            }
+            if (SrClientSession::where('user_id', $userId)->where('device_id', $deviceId)
+                ->where('started_at', '<=', $now)->where('ended_at', '>=', $windowStart)
+                ->where(function ($query) {
+                    $query->where('effective_bytes_up', '>', 0)->orWhere('effective_bytes_down', '>', 0)
+                        ->orWhere('distinct_destinations_count', '>', 0)
+                        ->orWhere('bidirectional_active_windows', '>', 0)
+                        ->orWhere('effective_connected_seconds', '>=', 120)
+                        ->orWhere('connection_presence_seconds', '>=', 120);
+                })->exists()) {
+                return;
+            }
+
+            $oldLevel = $device->trust_level;
+            $device->trust_level = 'blacklisted';
+            $device->exposure_tier = 'intl_only';
+            $device->save();
+            $reason = "probe_anomaly: {$probeCount} probes, 0 connects in 1h";
+            SrTrustProfile::updateOrCreate(
+                ['user_id' => $userId, 'device_id' => $deviceId],
+                [
+                    'trust_level' => 'blacklisted', 'exposure_tier' => 'intl_only',
+                    'behavior_score' => (int)$device->behavior_score,
+                    'last_evaluated_at' => time(), 'last_upgrade_reason' => $reason,
+                ]
+            );
+            SrAuditLog::log(
+                'trust.blacklisted', 'device_profile', $device->id,
+                ['trust_level' => $oldLevel], ['trust_level' => 'blacklisted'], $reason
+            );
+        }, 3);
     }
 }

@@ -609,48 +609,56 @@ class SmartRouteController extends Controller
             'reason' => 'required|string|max:200',
         ]);
 
-        $device = SrDeviceProfile::where('device_id', $request->input('device_id'))->first();
-        if (!$device) return ApiResponse::adminError('设备不存在', 404);
+        return DB::transaction(function () use ($request) {
+            $device = SrDeviceProfile::where('device_id', $request->input('device_id'))->lockForUpdate()->first();
+            if (!$device) return ApiResponse::adminError('设备不存在', 404);
 
-        $admin = $request->input('user');
-        $oldLevel = $device->trust_level;
-        $oldTier = $device->exposure_tier;
+            $admin = $request->input('user');
+            $oldLevel = $device->trust_level;
+            $oldTier = $device->exposure_tier;
 
-        $device->trust_level = $request->input('trust_level');
-        $device->exposure_tier = $request->input('exposure_tier');
-        $device->exposure_tier_override = $request->input('exposure_tier');
+            $device->trust_level = $request->input('trust_level');
+            $device->exposure_tier = $request->input('exposure_tier');
+            $device->exposure_tier_override = $request->input('exposure_tier');
 
-        // 如果是降级，设置冷却期
-        if ($request->input('trust_level') === 'blacklisted') {
-            $device->cooldown_until = time() + 86400 * 30;
-        }
+            // 如果是降级，设置冷却期
+            if ($request->input('trust_level') === 'blacklisted') {
+                $device->manual_ban_until = time() + 86400 * 30;
+                $device->cooldown_until = $device->manual_ban_until;
+            } elseif ($oldLevel === 'blacklisted') {
+                $device->probe_reviewed_at = time();
+                $device->manual_ban_until = null;
+                $device->cooldown_until = time() + (int)config('smartroute.downgrade.cooldown_hours', 48) * 3600;
+            }
 
-        $device->save();
+            $device->save();
 
-        // 同步更新 trust_profile
-        SrTrustProfile::updateOrCreate(
-            ['user_id' => $device->user_id, 'device_id' => $device->device_id],
-            [
-                'trust_level' => $request->input('trust_level'),
-                'exposure_tier' => $request->input('exposure_tier'),
-                'last_evaluated_at' => time(),
-            ]
-        );
+            // 同步更新 trust_profile
+            SrTrustProfile::updateOrCreate(
+                ['user_id' => $device->user_id, 'device_id' => $device->device_id],
+                [
+                    'trust_level' => $request->input('trust_level'),
+                    'exposure_tier' => $request->input('exposure_tier'),
+                    'last_evaluated_at' => time(),
+                    'last_upgrade_reason' => null,
+                ]
+            );
 
-        SrAuditLog::log(
-            'trust.admin_adjust',
-            'device_profile',
-            $device->id,
-            ['trust_level' => $oldLevel, 'exposure_tier' => $oldTier],
-            ['trust_level' => $request->input('trust_level'), 'exposure_tier' => $request->input('exposure_tier')],
-            $request->input('reason'),
-            $admin['id'] ?? null,
-            'admin',
-            null,
-            $request->ip()
-        );
+            SrAuditLog::log(
+                'trust.admin_adjust',
+                'device_profile',
+                $device->id,
+                ['trust_level' => $oldLevel, 'exposure_tier' => $oldTier],
+                ['trust_level' => $request->input('trust_level'), 'exposure_tier' => $request->input('exposure_tier')],
+                $request->input('reason'),
+                $admin['id'] ?? null,
+                'admin',
+                null,
+                $request->ip()
+            );
 
-        return ApiResponse::adminData(true);
+            return ApiResponse::adminData(true);
+        }, 3);
     }
 
     // ==================== 黑名单管理 ====================
@@ -688,33 +696,45 @@ class SmartRouteController extends Controller
             'reason' => 'required|string|max:200',
         ]);
 
-        $device = SrDeviceProfile::where('device_id', $request->input('device_id'))
-            ->where('trust_level', 'blacklisted')
-            ->first();
-        if (!$device) return ApiResponse::adminError('设备不在黑名单中', 404);
+        return DB::transaction(function () use ($request) {
+            $device = SrDeviceProfile::where('device_id', $request->input('device_id'))
+                ->where('trust_level', 'blacklisted')
+                ->lockForUpdate()->first();
+            if (!$device) return ApiResponse::adminError('设备不在黑名单中', 404);
 
-        $admin = $request->input('user');
+            $admin = $request->input('user');
 
-        SrAuditLog::log(
-            'trust.unblacklist',
-            'device_profile',
-            $device->id,
-            ['trust_level' => 'blacklisted'],
-            ['trust_level' => 'untrusted'],
-            $request->input('reason'),
-            $admin['id'] ?? null,
-            'admin',
-            null,
-            $request->ip()
-        );
+            SrAuditLog::log(
+                'trust.unblacklist',
+                'device_profile',
+                $device->id,
+                ['trust_level' => 'blacklisted'],
+                ['trust_level' => 'untrusted'],
+                $request->input('reason'),
+                $admin['id'] ?? null,
+                'admin',
+                null,
+                $request->ip()
+            );
 
-        $device->trust_level = 'untrusted';
-        $device->exposure_tier = 'intl_only';
-        $device->behavior_score = 0;
-        $device->cooldown_until = time() + (int)config('smartroute.downgrade.cooldown_hours', 48) * 3600;
-        $device->save();
+            $device->probe_reviewed_at = time();
+            $device->manual_ban_until = null;
+            $device->trust_level = 'untrusted';
+            $device->exposure_tier = 'intl_only';
+            $device->behavior_score = 0;
+            $device->cooldown_until = time() + (int)config('smartroute.downgrade.cooldown_hours', 48) * 3600;
+            $device->save();
 
-        return ApiResponse::adminData(true);
+            SrTrustProfile::updateOrCreate(
+                ['user_id' => $device->user_id, 'device_id' => $device->device_id],
+                [
+                    'trust_level' => 'untrusted', 'exposure_tier' => 'intl_only', 'behavior_score' => 0,
+                    'last_evaluated_at' => $device->probe_reviewed_at, 'last_upgrade_reason' => null,
+                ]
+            );
+
+            return ApiResponse::adminData(true);
+        }, 3);
     }
 
     public function forceUnbind(Request $request)

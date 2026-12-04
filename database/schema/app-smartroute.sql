@@ -114,6 +114,8 @@ CREATE TABLE IF NOT EXISTS `v2_sr_device_profiles` (
   `first_active_at` int(10) unsigned DEFAULT NULL COMMENT '首次活跃时间',
   `downgraded_at` int(10) unsigned DEFAULT NULL COMMENT '上次降级时间',
   `cooldown_until` int(10) unsigned DEFAULT NULL COMMENT '冷却期截止',
+  `probe_reviewed_at` int(10) unsigned DEFAULT NULL COMMENT '最近一次管理员复核并解除设备封禁的时间',
+  `manual_ban_until` int(10) unsigned DEFAULT NULL COMMENT '管理员设备封禁截止时间',
   `status` tinyint(4) NOT NULL DEFAULT 1 COMMENT '1=active 0=disabled',
   `created_at` int(10) unsigned DEFAULT NULL,
   `updated_at` int(10) unsigned DEFAULT NULL,
