@@ -4,6 +4,7 @@ namespace Tests\Unit;
 
 use App\Http\Controllers\V1\Admin\SmartRouteController;
 use App\Models\SmartRoute\SrDeviceProfile;
+use App\Models\SmartRoute\SrTrustProfile;
 use App\Services\SmartRoute\BehaviorTrustScorer;
 use App\Services\SmartRoute\TelemetryIngestService;
 use Illuminate\Database\Schema\Blueprint;
@@ -114,83 +115,117 @@ class SmartRouteProbeReviewTest extends TestCase
         $this->assertSame(200, $response->getStatusCode());
     }
 
-    private function assertDecision(string $level): void
+    private function seedScore(string $tier = 'intl_only', string $level = 'basic', int $score = 55): void
+    {
+        $values = ['trust_level' => $level, 'behavior_score' => $score, 'exposure_tier' => $tier];
+        $this->device->refresh()->update($values);
+        SrTrustProfile::updateOrCreate(['user_id' => 1, 'device_id' => 'pc'], $values);
+    }
+
+    private function assertDecision(string $level, ?int $score = null, string $tier = 'intl_only'): void
     {
         $this->device->refresh();
         $this->assertSame($level, $this->device->trust_level);
-        $this->assertSame('intl_only', $this->device->exposure_tier);
+        $this->assertSame($tier, $this->device->exposure_tier);
         $this->assertSame(1, $this->device->status);
+        if ($score !== null) $this->assertSame($score, $this->device->behavior_score);
         $profile = $this->device->trustProfile;
         if ($profile) {
             $this->assertSame($level, $profile->trust_level);
-            $this->assertSame('intl_only', $profile->exposure_tier);
+            $this->assertSame($tier, $profile->exposure_tier);
+            if ($score !== null) $this->assertSame($score, (int)$profile->behavior_score);
         }
+    }
+
+    private function assertHistoryReset(bool $expected, string $id = 'pc'): void
+    {
+        $result = $this->scorer->evaluate(1, $id);
+        $this->assertSame($expected, $result['probe_score_reset'] ?? false);
+    }
+
+    private function assertResetCount(int $expected): void
+    {
+        $this->assertSame($expected, DB::table('v2_sr_audit_logs')->where('action', 'trust.score_reset')->count());
+        $this->assertSame(0, DB::table('v2_sr_audit_logs')->where('action', 'trust.blacklisted')->count());
     }
 
     public function test_realtime_counts_distinct_manual_tests_and_only_new_evidence_after_release(): void
     {
         $start = $this->now - 600;
+        $this->seedScore();
         $this->events('node_list_refresh', $start, 30);
         $this->events('manual_single_latency_test', $start, 9);
         $this->events('manual_single_latency_test', $start, 9);
         $this->events('manual_batch_latency_test', $start, 9);
         $this->events('manual_single_latency_test', $this->now + 3600, 10);
-        $this->assertDecision('untrusted');
+        $this->assertDecision('basic', 55);
         $this->events('manual_batch_latency_test', $start + 9);
-        $this->assertDecision('blacklisted');
+        $this->assertDecision('untrusted', 0);
+        $this->assertResetCount(1);
         $this->assertNotNull($this->device->trustProfile);
+        $this->admin('blacklisted');
         $this->admin();
-        $this->assertDecision('untrusted');
+        $this->assertDecision('untrusted', 0);
         $this->assertGreaterThanOrEqual($this->now, $this->device->probe_reviewed_at);
         $this->assertTrue($this->device->isInCooldown());
 
         // Move review five minutes into the past to exercise both sides of the boundary without sleeping.
         $cutoff = $this->now - 300;
         $this->device->update(['probe_reviewed_at' => $cutoff]);
+        $this->seedScore();
         $this->events('manual_single_latency_test', $cutoff - 9, 10);
         $this->events('disconnect', $cutoff + 1);
         $this->events('manual_single_latency_test', $cutoff + 1, 9);
-        $this->assertDecision('untrusted');
+        $this->assertDecision('basic', 55);
         $this->events('manual_single_latency_test', $cutoff + 10);
-        $this->assertDecision('blacklisted');
-        $this->assertSame(2, DB::table('v2_sr_audit_logs')->where('action', 'trust.blacklisted')->count());
+        $this->assertDecision('untrusted', 0);
+        $this->assertResetCount(2);
     }
 
-    public function test_long_running_connection_and_non_probe_updates_cannot_trigger_a_ban(): void
+    public function test_long_running_connection_and_non_probe_updates_cannot_trigger_a_reset(): void
     {
+        $this->seedScore();
         $this->events('connect_success', $this->now - 4200, 1, 'active');
         $this->events('manual_batch_latency_test', $this->now - 60, 10);
-        $this->assertDecision('untrusted');
+        $this->assertDecision('basic', 55);
         // Late disconnect ends the old connection. A refresh must not re-evaluate the old probes.
         $this->events('disconnect', $this->now - 4000, 1, 'active');
         $this->events('node_list_refresh', $this->now);
-        $this->assertDecision('untrusted');
+        $this->assertDecision('basic', 55);
         $this->events('manual_single_latency_test', $this->now);
-        $this->assertDecision('blacklisted');
+        $this->assertDecision('untrusted', 0);
+        $this->assertResetCount(1);
     }
 
-    public function test_click_or_substantive_overlapping_session_prevents_realtime_ban(): void
+    public function test_click_or_substantive_overlapping_session_prevents_realtime_reset(): void
     {
+        $this->seedScore();
         $this->events('connect_click', $this->now - 300);
         $this->events('manual_single_latency_test', $this->now - 90, 10);
-        $this->assertDecision('untrusted');
+        $this->assertDecision('basic', 55);
         DB::table('v2_sr_telemetry_events')->where('event_type', 'connect_click')->delete();
         $this->reportSession('connected', $this->now - 4100, ['connection_presence_seconds' => 4000], 4000);
+        $this->seedScore();
         $this->events('manual_batch_latency_test', $this->now);
-        $this->assertDecision('untrusted');
+        $this->assertDecision('basic', 55);
+        $this->assertResetCount(0);
     }
 
-    public function test_historical_replays_and_delayed_uploads_cannot_reban_after_review(): void
+    public function test_historical_replays_and_delayed_uploads_cannot_trigger_resets_after_review(): void
     {
         $start = $this->now - 3000;
         for ($i = 1; $i <= 4; $i++) $this->reportSession('s' . $i, $start);
         $this->reportSession('s4', $start);
-        $this->assertDecision('untrusted');
+        $this->assertHistoryReset(false);
+        $this->seedScore();
         $this->reportSession('s5', $start);
-        $this->assertDecision('blacklisted');
+        $this->assertHistoryReset(true);
+        $this->assertDecision('untrusted', 0);
+        $this->admin('blacklisted');
         $this->admin();
         $this->scorer->evaluateAndUpdate(1, 'pc');
         $this->assertDecision('untrusted');
+        $this->assertHistoryReset(false);
         $cutoff = $this->now - 600;
         $this->device->update(['probe_reviewed_at' => $cutoff]);
         $this->reportSession('late', $cutoff - 20);
@@ -199,9 +234,12 @@ class SmartRouteProbeReviewTest extends TestCase
         DB::table('v2_sr_client_sessions')->where('session_id', 's5')->update(['created_at' => $start]);
         $this->reportSession('s5', $cutoff + 10);
         for ($i = 1; $i <= 4; $i++) $this->reportSession('new' . $i, $cutoff + 50);
-        $this->assertDecision('untrusted');
+        $this->assertHistoryReset(false);
+        $this->seedScore();
         $this->reportSession('new5', $cutoff + 60);
-        $this->assertDecision('blacklisted');
+        $this->assertHistoryReset(true);
+        $this->assertDecision('untrusted', 0);
+        $this->assertResetCount(2);
     }
 
     public function test_use_evidence_vetoes_probe_labels_without_creating_stable_usage_credit(): void
@@ -219,6 +257,7 @@ class SmartRouteProbeReviewTest extends TestCase
             $this->reportSession($field, $start, [$field => $value]);
         }
         $this->assertDecision('untrusted');
+        $this->assertHistoryReset(false);
         $this->assertEquals(0, DB::table('v2_sr_behavior_daily_agg')->sum('stable_session_count'));
         $this->assertSame(0, DB::table('v2_sr_audit_logs')->count());
     }
@@ -231,22 +270,25 @@ class SmartRouteProbeReviewTest extends TestCase
             $this->reportSession('use' . $i, $yesterday - 86400, ['effective_bytes_up' => 100], 10, 'brief');
         }
         for ($i = 0; $i < 8; $i++) $this->reportSession('s' . $i, $yesterday);
-        $this->assertDecision('untrusted'); // 8/10 equals 0.8
+        $this->assertHistoryReset(false); // 8/10 equals 0.8
         $this->reportSession('s8', $yesterday);
-        $this->assertDecision('blacklisted'); // 9/11 exceeds 0.8 even though the mean of daily ratios is 0.5
+        $this->assertHistoryReset(true); // 9/11 exceeds 0.8 even though the mean of daily ratios is 0.5
+        $this->assertDecision('untrusted', 0);
         $other = $this->device->replicate();
         $other->fill(['device_id' => 'other', 'trust_level' => 'untrusted'])->save();
         $this->scorer->evaluateAndUpdate(1, 'other');
         $this->assertSame('untrusted', $other->refresh()->trust_level);
+        $this->assertHistoryReset(false, 'other');
     }
 
-    public function test_expired_or_missing_raw_evidence_alone_cannot_blacklist_a_device(): void
+    public function test_expired_or_missing_raw_evidence_alone_cannot_reset_a_score(): void
     {
         for ($i = 0; $i < 5; $i++) $this->reportSession('old' . $i, $this->now - 15 * 86400);
-        $this->assertDecision('untrusted');
+        $this->assertHistoryReset(false);
         DB::table('v2_sr_behavior_daily_agg')->update(['date' => date('Y-m-d', $this->now)]);
         $this->scorer->evaluateAndUpdate(1, 'pc');
-        $this->assertDecision('untrusted');
+        $this->assertHistoryReset(false);
+        $this->assertResetCount(0);
     }
 
     public function test_low_volume_probe_days_cannot_outweigh_sessions_on_a_busier_day(): void
@@ -257,7 +299,7 @@ class SmartRouteProbeReviewTest extends TestCase
         }
         for ($i = 0; $i < 5; $i++) $this->reportSession('s' . $i, $yesterday - $i * 86400);
         // Five probe days out of six, but only five of the seven sessions were probes.
-        $this->assertDecision('untrusted');
+        $this->assertHistoryReset(false);
     }
 
     /**
@@ -277,13 +319,44 @@ class SmartRouteProbeReviewTest extends TestCase
             }
         });
         if ($path === 'history') {
-            for ($i = 0; $i < 5; $i++) $this->reportSession('s' . $i, $this->now - 600);
+            for ($i = 0; $i < 4; $i++) $this->reportSession('s' . $i, $this->now - 600);
+            $this->seedScore();
+            $this->reportSession('s4', $this->now - 600);
         } else {
+            $this->seedScore();
             $this->events('manual_single_latency_test', $this->now - 600, 10);
         }
         $this->assertTrue($reviewed);
-        $this->assertDecision('untrusted');
+        $this->assertDecision('basic', 55);
         $this->assertSame(0, DB::table('v2_sr_audit_logs')->count());
+    }
+
+    /** @dataProvider partialResets */
+    public function test_reset_preserves_access_and_cooldown_and_is_logged_only_once(
+        string $path, string $level, int $score
+    ): void
+    {
+        if ($path === 'history') {
+            for ($i = 0; $i < 4; $i++) $this->reportSession('s' . $i, $this->now - 600);
+        }
+        $this->seedScore('domestic_limited', $level, $score);
+        $this->device->update([
+            'cooldown_until' => $this->now + 86400, 'exposure_tier_override' => 'domestic_limited',
+        ]);
+        if ($path === 'history') {
+            $this->reportSession('s4', $this->now - 600);
+            $this->assertHistoryReset(true);
+            $this->scorer->evaluateAndUpdate(1, 'pc');
+        } else {
+            $this->events('manual_single_latency_test', $this->now - 600, 10);
+            $this->events('manual_batch_latency_test', $this->now);
+        }
+        $this->assertDecision('untrusted', 0, 'domestic_limited');
+        $this->assertSame('domestic_limited', $this->device->exposure_tier_override);
+        $this->assertSame($this->now + 86400, $this->device->cooldown_until);
+        $this->assertNull($this->device->manual_ban_until);
+        $this->assertNull($this->device->probe_reviewed_at);
+        $this->assertResetCount(1);
     }
 
     public static function scoringPaths(): array
@@ -291,11 +364,23 @@ class SmartRouteProbeReviewTest extends TestCase
         return [['realtime'], ['history']];
     }
 
+    public static function partialResets(): array
+    {
+        return [
+            ['realtime', 'untrusted', 8], ['history', 'untrusted', 8],
+            ['realtime', 'basic', 0], ['history', 'basic', 0],
+        ];
+    }
+
     public function test_manual_blacklist_survives_scoring_until_release_or_expiry(): void
     {
+        $this->seedScore();
         $this->admin('blacklisted');
+        $this->events('manual_single_latency_test', $this->now - 600, 10);
+        for ($i = 0; $i < 5; $i++) $this->reportSession('s' . $i, $this->now - 5400);
         $this->scorer->evaluateAndUpdate(1, 'pc');
-        $this->assertDecision('blacklisted');
+        $this->assertDecision('blacklisted', 55);
+        $this->assertResetCount(0);
         $this->assertGreaterThan($this->now, $this->device->manual_ban_until);
         $this->admin('untrusted');
         $this->assertDecision('untrusted');

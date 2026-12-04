@@ -106,10 +106,10 @@ final class BehaviorTrustScorer
         $dsMb = ($aggDs->sum('effective_bytes_down') + $aggDs->sum('effective_bytes_up')) / (1024 * 1024);
         $dsDest = $aggDs->max('distinct_destinations_daily') ?? 0;
 
-        // ===== 第五条：只刷测试不连接 → blacklisted =====
+        // 自动探测风控只清零信任分。封禁只能由管理员手动决定。
         $downCfg = $cfg['downgrade'] ?? [];
         $probeAnomalyThreshold = (float)($downCfg['probe_anomaly_threshold'] ?? 0.8);
-        // 日汇总只用于初筛。账号历史中的其他设备、已复核的旧记录均不能作为拉黑依据。
+        // 日汇总只用于初筛。其他设备和已复核的旧记录均不参与清零判定。
         $reviewedAt = (int)($device->probe_reviewed_at ?? 0);
         $days = in_array($dataScope, ['account_history', 'device_history'], true)
             ? $this->historyScanDays($maxWindowDays) : $piDays;
@@ -122,8 +122,9 @@ final class BehaviorTrustScorer
                 $reasons[] = 'probe_only_anomaly: ratio=' . round($ratio, 4);
                 return [
                     'behavior_score' => 0,
-                    'trust_level' => TrustLevel::BLACKLISTED,
-                    'exposure_tier' => ExposureTier::INTL_ONLY,
+                    'trust_level' => TrustLevel::UNTRUSTED,
+                    'exposure_tier' => $device->exposure_tier ?? ExposureTier::INTL_ONLY,
+                    'probe_score_reset' => true,
                     'reasons' => $reasons,
                 ];
             }
@@ -395,6 +396,7 @@ final class BehaviorTrustScorer
                 return $this->currentDecision($device, 'manual_ban_active');
             }
             if ($device->status !== $snapshot->status
+                || $device->behavior_score !== $snapshot->behavior_score
                 || $device->probe_reviewed_at !== $snapshot->probe_reviewed_at
                 || $device->manual_ban_until !== $snapshot->manual_ban_until
                 || $device->trust_level !== $snapshot->trust_level
@@ -403,6 +405,8 @@ final class BehaviorTrustScorer
             }
             $oldLevel = $device->trust_level;
             $oldTier = $device->exposure_tier;
+            $oldScore = (int)$device->behavior_score;
+            $reset = !empty($result['probe_score_reset']);
 
             $device->behavior_score = $result['behavior_score'];
             $device->trust_level = $result['trust_level'];
@@ -416,17 +420,18 @@ final class BehaviorTrustScorer
                     'behavior_score' => $result['behavior_score'],
                     'exposure_tier' => $result['exposure_tier'],
                     'last_evaluated_at' => time(),
-                    'last_upgrade_reason' => $result['trust_level'] !== $oldLevel ? mb_substr(implode('; ', $result['reasons']), 0, 250) : null,
+                    'last_upgrade_reason' => ($reset || $result['trust_level'] !== $oldLevel)
+                        ? mb_substr(implode('; ', $result['reasons']), 0, 250) : null,
                 ]
             );
 
-            if ($oldLevel !== $result['trust_level']) {
+            if ($oldLevel !== $result['trust_level'] || ($reset && $oldScore !== 0)) {
                 SrAuditLog::log(
-                    'trust.level_changed',
+                    $reset ? 'trust.score_reset' : 'trust.level_changed',
                     'device_profile',
                     $device->id,
-                    ['trust_level' => $oldLevel, 'exposure_tier' => $oldTier],
-                    ['trust_level' => $result['trust_level'], 'exposure_tier' => $result['exposure_tier']],
+                    ['trust_level' => $oldLevel, 'exposure_tier' => $oldTier, 'behavior_score' => $oldScore],
+                    ['trust_level' => $result['trust_level'], 'exposure_tier' => $result['exposure_tier'], 'behavior_score' => $result['behavior_score']],
                     implode('; ', $result['reasons'])
                 );
             }

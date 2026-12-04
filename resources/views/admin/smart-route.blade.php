@@ -498,7 +498,7 @@
                     <div>
                         <label class="label">探测异常比率阈值</label>
                         <input type="number" step="0.01" class="input-field" x-model.number="cfg.downgrade.probe_anomaly_threshold" min="0" max="1">
-                        <p class="hint">探测行为异常比率超过此值触发降级</p>
+                        <p class="hint">同一设备累计至少 5 次纯探测，且占比超过此值时，信任分归零。系统不会自动拉黑设备。</p>
                     </div>
                 </div>
             </div>
@@ -1154,6 +1154,7 @@
                         <select class="input-field" style="width:180px" x-model="auditFilterAction" @change="auditPage=1,loadAuditLogs()">
                             <option value="">全部操作</option>
                             <option value="trust.level_changed">信任等级变更</option>
+                            <option value="trust.score_reset">设备信任分归零</option>
                             <option value="trust.auto_downgrade">自动降级</option>
                             <option value="trust.admin_adjust">管理员调级</option>
                             <option value="trust.blacklisted">标记黑名单</option>

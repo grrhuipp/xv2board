@@ -424,22 +424,28 @@ final class TelemetryIngestService
             }
 
             $oldLevel = $device->trust_level;
-            $device->trust_level = 'blacklisted';
-            $device->exposure_tier = 'intl_only';
+            $oldScore = (int)$device->behavior_score;
+            // Only reset earned trust. Keep the device bound and leave tier,
+            // administrator overrides and cooldowns to the ordinary policy.
+            $device->trust_level = 'untrusted';
+            $device->behavior_score = 0;
             $device->save();
             $reason = "probe_anomaly: {$probeCount} probes, 0 connects in 1h";
             SrTrustProfile::updateOrCreate(
                 ['user_id' => $userId, 'device_id' => $deviceId],
                 [
-                    'trust_level' => 'blacklisted', 'exposure_tier' => 'intl_only',
-                    'behavior_score' => (int)$device->behavior_score,
+                    'trust_level' => 'untrusted', 'exposure_tier' => $device->exposure_tier,
+                    'behavior_score' => 0,
                     'last_evaluated_at' => time(), 'last_upgrade_reason' => $reason,
                 ]
             );
-            SrAuditLog::log(
-                'trust.blacklisted', 'device_profile', $device->id,
-                ['trust_level' => $oldLevel], ['trust_level' => 'blacklisted'], $reason
-            );
+            if ($oldLevel !== 'untrusted' || $oldScore !== 0) {
+                SrAuditLog::log(
+                    'trust.score_reset', 'device_profile', $device->id,
+                    ['trust_level' => $oldLevel, 'behavior_score' => $oldScore],
+                    ['trust_level' => 'untrusted', 'behavior_score' => 0], $reason
+                );
+            }
         }, 3);
     }
 }

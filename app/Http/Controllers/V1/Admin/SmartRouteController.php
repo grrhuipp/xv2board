@@ -1428,6 +1428,7 @@ class SmartRouteController extends Controller
             'device.bulk_purge' => '批量清理设备',
             'audit.purge_logs' => '清理审计日志',
             'trust.level_changed' => '信任等级变更',
+            'trust.score_reset' => '设备信任分归零',
             'trust.admin_adjust' => '管理员调级',
             'trust.auto_downgrade' => '自动降级',
             'trust.blacklisted' => '拉黑设备',
