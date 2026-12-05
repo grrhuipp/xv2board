@@ -2,7 +2,6 @@
 
 use App\Services\ThemeService;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\Cache;
 
 /*
 |--------------------------------------------------------------------------
@@ -96,34 +95,7 @@ Route::get('/' . config('v2board.secure_path', config('v2board.frontend_admin_pa
     ]);
 });
 
-// SmartRoute → Horizon 监控跳板
-// 流程：Blade 前端用 admin auth_data 调 POST /api/v1/<secure_path>/smart-route/horizon/grant
-//       拿到 token 后浏览器跳转到这里，我们把 token 换成 HttpOnly cookie，再 302 到 /monitor
-
+// 旧管理页使用一次性跳转码。新版在管理员 API 中直接签发监控 Cookie。
 Route::get('/' . config('v2board.secure_path', config('v2board.frontend_admin_path', hash('crc32b', config('app.key')))) . '/horizon-auth', function (Request $request) {
-    $token = (string) $request->query('token', '');
-    if ($token === '') {
-        abort(400, '缺少 token，请从后台重新进入');
-    }
-    $cacheKey = 'HORIZON_ADMIN_GRANT:' . hash('sha256', $token);
-    $grant = Cache::get($cacheKey);
-    if (empty($grant) || empty($grant['admin_id'])) {
-        abort(403, '凭证已过期或无效，请回后台重新登录后再进入队列监控');
-    }
-
-    $ttl = 6 * 3600;
-    $cookieValue = $token;
-    // HttpOnly + SameSite=Lax，随浏览器域名自动带上给 /monitor
-    return redirect('/monitor')
-        ->withCookie(cookie(
-            'horizon_admin',
-            $cookieValue,
-            $ttl / 60,        // minutes
-            '/',
-            null,
-            $request->isSecure(),
-            true,             // HttpOnly
-            false,
-            'Lax'
-        ));
+    return \App\Services\HorizonAdminAccess::exchange($request);
 });

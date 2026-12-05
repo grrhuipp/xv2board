@@ -4,7 +4,6 @@ namespace App\Services\SmartRoute;
 
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Queue;
-use Illuminate\Support\Facades\Redis;
 use Throwable;
 
 class SmartRouteMetricsService
@@ -222,6 +221,10 @@ class SmartRouteMetricsService
             $reasons[] = 'queue.default=sync（未启用异步队列）';
         }
 
+        if ($pending === null) {
+            $status = 'unknown';
+            $reasons[] = '无法读取队列长度，请检查队列连接';
+        }
         if ($syncFallback5m > 0) {
             $status = $status === 'healthy' ? 'degraded' : $status;
             $reasons[] = "近5分钟有 {$syncFallback5m} 个批次同步降级（入队失败）";
@@ -262,6 +265,7 @@ class SmartRouteMetricsService
 
     public function runtimeStatus(array $globalIngress = []): array
     {
+        $health = $this->queueHealth();
         $manifestReq1m = $this->sumRecent('manifest:req', 1);
         $manifestReq5m = $this->sumRecent('manifest:req', 5);
         $manifestHit5m = $this->sumRecent('manifest:hit', 5);
@@ -305,7 +309,7 @@ class SmartRouteMetricsService
             ],
             'telemetry_queue' => [
                 'queue' => 'smart_route_telemetry',
-                'pending_batches' => $this->queuePendingBatches('smart_route_telemetry'),
+                'pending_batches' => $health['pending_batches'],
                 'enqueued_events_1m' => $this->sumRecent('telemetry:enqueued_events', 1),
                 'processed_events_1m' => $this->sumRecent('telemetry:processed_events', 1),
                 'failed_batches_1h' => $this->sumRecent('telemetry:failed_batches', 60),
@@ -316,7 +320,7 @@ class SmartRouteMetricsService
                 'avg_delay_ms_5m' => $telemetryDelayCount5m > 0 ? round($telemetryDelaySum5m / $telemetryDelayCount5m) : 0,
                 'last_processed_at' => $this->lastProcessedAt(),
             ],
-            'queue_health' => $this->queueHealth(),
+            'queue_health' => $health,
             'resilience' => [
                 'manifest_degrade_served_1h' => $this->sumRecent('resilience:manifest_degrade_served', 60),
                 'manifest_unavailable_1h' => $this->sumRecent('resilience:manifest_unavailable', 60),
@@ -372,16 +376,13 @@ class SmartRouteMetricsService
         return 'sr:metrics:' . $name . ':' . date('YmdHi', $timestamp ?? time());
     }
 
-    private function queuePendingBatches(string $queue): int
+    private function queuePendingBatches(string $queue): ?int
     {
         try {
             return (int)Queue::size($queue);
         } catch (Throwable $e) {
-            try {
-                return (int)Redis::connection()->llen('queues:' . $queue);
-            } catch (Throwable $inner) {
-                return 0;
-            }
+            // A different Redis connection (or just its ready list) cannot verify this queue.
+            return null;
         }
     }
 

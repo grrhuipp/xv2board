@@ -49,14 +49,9 @@
         var li = document.createElement('li');
         li.className = 'nav-main-item';
         li.setAttribute('data-sr-menu', '1');
-        li.innerHTML = '<a class="nav-main-link" href="' + srUrl + '">'
+        li.innerHTML = '<a class="nav-main-link" target="_blank" rel="noopener" title="SmartRoute 智能路由" href="' + srUrl + '">'
             + '<i class="nav-main-link-icon si si-globe"></i>'
-            + '<span class="nav-main-link-name">SmartRoute</span></a>';
-
-        li.querySelector('a').addEventListener('click', function(e){
-            e.preventDefault();
-            window.open(srUrl, '_blank');
-        });
+            + '<span class="nav-main-link-name">App 管理</span></a>';
 
         // Find the last item (horizon/queue monitor) and insert before it
         var allLi = ul.querySelectorAll(':scope > li');

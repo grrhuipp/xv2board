@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Services\SmartRoute;
 
+use App\Services\SmartRoute\Enums\ExposureTier;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
@@ -82,6 +83,17 @@ final class SettingsService
         }
     }
 
+    /** 管理端读取实际库值，不能把配置表读取失败伪装成默认配置。 */
+    public function adminConfig(): array
+    {
+        $config = Config::get('smartroute', []);
+        foreach ($this->loadFromDb(true) as $section => $fields) {
+            $config[$section] = array_replace($config[$section] ?? [], $fields);
+        }
+        return $config;
+    }
+
+    /** 只写入明确提交的键，保留同组中的其他配置（含品牌自定义字段）。 */
     public function saveSections(array $sections): array
     {
         $normalized = $this->normalizeSections($sections);
@@ -93,6 +105,22 @@ final class SettingsService
         }
 
         DB::transaction(function () use ($normalized) {
+            if (isset($normalized['environment'])) {
+                $environment = array_replace(
+                    SmartRouteSchema::configDefaults()['environment'],
+                    $this->adminConfig()['environment'] ?? [],
+                    $normalized['environment']
+                );
+                foreach (['desktop' => '桌面端', 'android_wifi' => 'Android Wi-Fi',
+                    'ios_wifi' => 'iOS Wi-Fi', 'mobile_cellular' => '手机蜂窝网络'] as $prefix => $label) {
+                    $default = $prefix . '_default_tier';
+                    $max = $prefix . '_max_tier';
+                    if ((isset($normalized['environment'][$default]) || isset($normalized['environment'][$max]))
+                        && ExposureTier::isHigherThan($environment[$default], $environment[$max])) {
+                        throw new \InvalidArgumentException("{$label}的初始层级不能高于最高层级");
+                    }
+                }
+            }
             $now = time();
             foreach ($normalized as $section => $values) {
                 foreach ($values as $key => $value) {
@@ -105,11 +133,6 @@ final class SettingsService
                         ['value_json' => $json, 'updated_at' => $now]
                     );
                 }
-
-                DB::table(self::TABLE)
-                    ->where('section', $section)
-                    ->whereNotIn('key_name', array_keys($values))
-                    ->delete();
             }
         });
 
@@ -179,6 +202,9 @@ final class SettingsService
     private function normalizeValue(string $section, string $key, $value, array $rule)
     {
         $type = $rule[0];
+        if ($type !== 'array_string' && $value !== null && !is_scalar($value)) {
+            throw new \InvalidArgumentException("配置 {$section}.{$key} 类型不正确");
+        }
         switch ($type) {
             case 'bool_int':
                 $bool = filter_var($value, FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE);
@@ -187,30 +213,26 @@ final class SettingsService
                 }
                 return $bool ? 1 : 0;
             case 'int':
-                if ($value === '' || $value === null || !is_numeric($value)) {
-                    throw new \InvalidArgumentException("配置 {$section}.{$key} 必须是数字");
-                }
-                $int = (int)$value;
-                return max((int)$rule[1], min((int)$rule[2], $int));
             case 'float':
-                if ($value === '' || $value === null || !is_numeric($value)) {
-                    throw new \InvalidArgumentException("配置 {$section}.{$key} 必须是数字");
+                if (!is_numeric($value) || !is_finite((float)$value) || $value < $rule[1] || $value > $rule[2]
+                    || ($type === 'int' && (float)$value !== floor((float)$value))) {
+                    $kind = $type === 'int' ? '整数' : '数值';
+                    throw new \InvalidArgumentException("配置 {$section}.{$key} 必须是 {$rule[1]} 至 {$rule[2]} 之间的{$kind}");
                 }
-                $float = (float)$value;
-                return max((float)$rule[1], min((float)$rule[2], $float));
+                return $type === 'int' ? (int)$value : (float)$value;
             case 'tier':
                 return $this->enumValue($section, $key, (string)$value, ['intl_only', 'public_intl', 'domestic_limited', 'domestic_sensitive']);
             case 'enum':
                 return $this->enumValue($section, $key, (string)$value, $rule[1]);
             case 'host':
                 $host = trim((string)$value);
-                if (strlen($host) > 255) {
-                    throw new \InvalidArgumentException("配置 {$section}.{$key} 长度不能超过 255");
+                if ($host !== '' && !self::validIngressHost($host)) {
+                    throw new \InvalidArgumentException("配置 {$section}.{$key} 需填写域名或 IP，端口请单独填写");
                 }
                 return $host;
             case 'port':
                 if ($value === '' || $value === null) return 0;
-                if (!is_numeric($value)) {
+                if (filter_var($value, FILTER_VALIDATE_INT) === false) {
                     throw new \InvalidArgumentException("配置 {$section}.{$key} 必须是端口数字");
                 }
                 $port = (int)$value;
@@ -230,10 +252,22 @@ final class SettingsService
                     throw new \InvalidArgumentException("配置 {$section}.{$key} 必须是数组");
                 }
                 $maxItems = (int)($rule[1] ?? 100);
+                if (count($value) > $maxItems) {
+                    throw new \InvalidArgumentException("配置 {$section}.{$key} 最多 {$maxItems} 项");
+                }
                 $items = [];
-                foreach (array_slice($value, 0, $maxItems) as $item) {
-                    $item = trim((string)$item);
-                    if ($item !== '') $items[] = $item;
+                foreach ($value as $item) {
+                    if (!is_string($item) || trim($item) === '') {
+                        throw new \InvalidArgumentException("配置 {$section}.{$key} 的每项都需填写");
+                    }
+                    $item = trim($item);
+                    if ($section === 'security' && $key === 'ssl_pins') {
+                        $bytes = base64_decode($item, true);
+                        if ($bytes === false || strlen($bytes) !== 32 || base64_encode($bytes) !== $item) {
+                            throw new \InvalidArgumentException('证书指纹必须是有效的 SHA-256 Base64 值');
+                        }
+                    }
+                    $items[] = $item;
                 }
                 return $items;
         }
@@ -261,14 +295,21 @@ final class SettingsService
         }
     }
 
-    private function loadFromDb(): array
+    public static function validIngressHost(string $host): bool
     {
-        if (!$this->ensureTable()) {
+        return filter_var($host, FILTER_VALIDATE_IP) !== false
+            || filter_var($host, FILTER_VALIDATE_DOMAIN, FILTER_FLAG_HOSTNAME) !== false;
+    }
+
+    private function loadFromDb(bool $strict = false): array
+    {
+        if (!$strict && !$this->ensureTable()) {
             return [];
         }
         try {
             $rows = DB::table(self::TABLE)->get(['section', 'key_name', 'value_json']);
         } catch (Throwable $e) {
+            if ($strict) throw $e;
             return [];
         }
         $out = [];

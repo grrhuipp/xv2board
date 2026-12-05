@@ -34,7 +34,11 @@ class SmartRouteController extends Controller
 
     public function fetch(Request $request)
     {
-        $config = config('smartroute', []);
+        try {
+            $config = (new SettingsService())->adminConfig();
+        } catch (\Illuminate\Database\QueryException $e) {
+            return ApiResponse::adminError('无法读取 SmartRoute 配置，请检查数据库连接与 v2_sr_settings 表', 503);
+        }
         $defaults = self::defaults();
         foreach ($defaults as $section => $fields) {
             if (!isset($config[$section])) {
@@ -47,7 +51,7 @@ class SmartRouteController extends Controller
                 }
             }
         }
-        return ApiResponse::adminData($config);
+        return ApiResponse::adminData($config)->header('X-SmartRoute-Partial-Save', '1');
     }
 
     public function save(Request $request)
@@ -58,6 +62,9 @@ class SmartRouteController extends Controller
         $settings = new SettingsService();
         try {
             $writtenSections = $settings->saveSections($data);
+            if (!$writtenSections) {
+                return ApiResponse::adminError('未提交可保存的配置，请刷新后重试', 422);
+            }
         } catch (\InvalidArgumentException $e) {
             return ApiResponse::adminError($e->getMessage(), 422);
         }
@@ -208,29 +215,36 @@ class SmartRouteController extends Controller
             $accountQuery->where('trust_level', 'blacklisted');
         }
         if ($search !== '') {
-            $matchedUserIds = User::where('email', 'like', "%{$search}%")
-                ->pluck('id')
-                ->map(fn($id) => (int)$id)
-                ->all();
-
-            $accountQuery->where(function ($query) use ($search, $matchedUserIds) {
-                $query->where('device_id', 'like', "%{$search}%")
-                    ->orWhere('last_ip', 'like', "%{$search}%")
-                    ->orWhere('last_client_ip', 'like', "%{$search}%")
-                    ->orWhere('last_request_ip', 'like', "%{$search}%");
-
+            $keyword = '%' . addcslashes($search, '\\%_') . '%';
+            $match = function ($query) use ($search, $keyword) {
+                $query->where('device_id', 'like', $keyword)->orWhere('last_ip', 'like', $keyword)
+                    ->orWhereIn('user_id', User::select('id')->where('email', 'like', $keyword));
                 if (ctype_digit($search)) {
                     $query->orWhere('user_id', (int)$search);
                 }
-                if (!empty($matchedUserIds)) {
-                    $query->orWhereIn('user_id', $matchedUserIds);
-                }
+            };
+            $accountQuery->where(function ($query) use ($match, $keyword) {
+                $match($query);
+                $query->orWhere('last_client_ip', 'like', $keyword)->orWhere('last_request_ip', 'like', $keyword);
             });
+            // 仅显式搜索时补充没有 SR 档案的旧版登录设备，无需将全站账号加载到内存。
+            if (!$tier && !$trust && !$request->input('blacklisted_only')) {
+                $legacy = UserDevice::select('user_id', DB::raw('MAX(last_active_at) as account_last_active_at'))
+                    ->where('status', 1)->where($match)
+                    ->when($platform, fn($q) => $q->where('os_type', $platform))
+                    ->whereNotExists(function ($q) {
+                        $q->selectRaw('1')->from('v2_sr_device_profiles as sr')
+                            ->whereColumn('sr.user_id', 'v2_user_devices.user_id')
+                            ->whereColumn('sr.device_id', 'v2_user_devices.device_id');
+                    })->groupBy('user_id');
+                $accountQuery = DB::query()->fromSub($accountQuery->unionAll($legacy), 'matches')
+                    ->select('user_id', DB::raw('MAX(account_last_active_at) as account_last_active_at'))
+                    ->groupBy('user_id');
+            }
         }
 
         $accounts = $accountQuery
-            ->orderByRaw('MAX(last_active_at) IS NULL ASC')
-            ->orderByRaw('MAX(last_active_at) DESC')
+            ->orderByDesc('account_last_active_at')
             ->orderBy('user_id', 'desc')
             ->paginate($perPage);
 
@@ -239,7 +253,14 @@ class SmartRouteController extends Controller
 
         $devicesByUser = empty($userIds)
             ? collect()
-            : SrDeviceProfile::with('trustProfile')
+            : SrDeviceProfile::with(['trustProfile' => function ($query) {
+                    // 旧账号可能留下同名设备的历史信任档案。
+                    $query->whereExists(function ($q) {
+                        $q->selectRaw('1')->from('v2_sr_device_profiles as sr')
+                            ->whereColumn('sr.device_id', 'v2_sr_trust_profiles.device_id')
+                            ->whereColumn('sr.user_id', 'v2_sr_trust_profiles.user_id');
+                    });
+                }])
                 ->whereIn('user_id', $userIds)
                 ->orderByRaw('last_active_at IS NULL ASC')
                 ->orderBy('last_active_at', 'desc')
@@ -268,9 +289,10 @@ class SmartRouteController extends Controller
                 fn($device) => in_array($device->device_id, $srDeviceIds, true)
             );
             $activeDevices = $devices->filter(fn($device) => (int)$device->status === 1);
-            $lastDevice = $devices->sortByDesc(fn($device) => (($device->last_active_at ?? 0) * 1000000) + ($device->created_at ?? 0))->first();
+            $allDevices = $devices->concat($ghostDevices);
+            $lastDevice = $allDevices->sortByDesc('last_active_at')->first();
             $riskDevices = $devices;
-            $matchedDeviceIds = $search === '' ? [] : $devices
+            $matchedDeviceIds = $search === '' ? [] : $allDevices
                 ->filter(fn($device) => $this->deviceMatchesSearch($device, $search))
                 ->pluck('device_id')
                 ->values()
@@ -297,8 +319,8 @@ class SmartRouteController extends Controller
                 'last_active_at' => $lastDevice && $lastDevice->last_active_at ? date('Y-m-d H:i:s', $lastDevice->last_active_at) : null,
                 'last_ip' => $lastDevice->last_ip ?? null,
                 'last_device_id' => $lastDevice->device_id ?? null,
-                'highest_risk_trust_level' => $this->worstTrustLevel($riskDevices),
-                'highest_exposure_tier' => $this->highestExposureTier($riskDevices),
+                'highest_risk_trust_level' => $devices->isEmpty() ? null : $this->worstTrustLevel($riskDevices),
+                'highest_exposure_tier' => $devices->isEmpty() ? null : $this->highestExposureTier($riskDevices),
                 'risk_summary' => [
                     'blacklisted_count' => $riskDevices->where('trust_level', TrustLevel::BLACKLISTED)->count(),
                     'untrusted_count' => $riskDevices->where('trust_level', TrustLevel::UNTRUSTED)->count(),
@@ -348,7 +370,7 @@ class SmartRouteController extends Controller
         ];
     }
 
-    private function deviceMatchesSearch(SrDeviceProfile $device, string $search): bool
+    private function deviceMatchesSearch(SrDeviceProfile|UserDevice $device, string $search): bool
     {
         return stripos((string)$device->device_id, $search) !== false
             || stripos((string)($device->last_ip ?? ''), $search) !== false
@@ -383,7 +405,7 @@ class SmartRouteController extends Controller
         if (!$device) return ApiResponse::adminError('设备不存在', 404);
 
         $user = User::find($device->user_id);
-        $trustProfile = SrTrustProfile::where('device_id', $deviceId)->first();
+        $trustProfile = SrTrustProfile::where('device_id', $deviceId)->where('user_id', $device->user_id)->first();
 
         $cfg = config('smartroute', []);
         $dataScope = (string)($cfg['evaluation']['data_scope'] ?? 'recent_device');
@@ -412,12 +434,14 @@ class SmartRouteController extends Controller
 
         // 列表只展示最近 14 天当前设备，避免历史模式下明细过长
         $agg14d = SrBehaviorDailyAgg::where('device_id', $deviceId)
+            ->where('user_id', $device->user_id)
             ->where('date', '>=', date('Y-m-d', strtotime('-14 days')))
             ->orderBy('date', 'desc')
             ->get();
 
         // 最近 20 个会话
         $sessions = SrClientSession::where('device_id', $deviceId)
+            ->where('user_id', $device->user_id)
             ->orderBy('created_at', 'desc')
             ->limit(20)
             ->get()
@@ -612,6 +636,9 @@ class SmartRouteController extends Controller
         return DB::transaction(function () use ($request) {
             $device = SrDeviceProfile::where('device_id', $request->input('device_id'))->lockForUpdate()->first();
             if (!$device) return ApiResponse::adminError('设备不存在', 404);
+            if ($request->filled('user_id') && (int)$device->user_id !== (int)$request->input('user_id')) {
+                return ApiResponse::adminError('设备不属于该账号，请刷新列表', 409);
+            }
 
             $admin = $request->input('user');
             $oldLevel = $device->trust_level;
@@ -701,6 +728,9 @@ class SmartRouteController extends Controller
                 ->where('trust_level', 'blacklisted')
                 ->lockForUpdate()->first();
             if (!$device) return ApiResponse::adminError('设备不在黑名单中', 404);
+            if ($request->filled('user_id') && (int)$device->user_id !== (int)$request->input('user_id')) {
+                return ApiResponse::adminError('设备不属于该账号，请刷新列表', 409);
+            }
 
             $admin = $request->input('user');
 
@@ -745,11 +775,17 @@ class SmartRouteController extends Controller
         ]);
 
         $requestDeviceId = $request->input('device_id');
-        $device = SrDeviceProfile::where(function ($query) use ($requestDeviceId) {
-            $query->where('device_id', $requestDeviceId)
-                ->orWhere('install_id', $requestDeviceId);
-        })->first();
+        // 唯一设备 ID 优先，旧客户端的安装 ID 仅在没有歧义时接受。
+        $device = SrDeviceProfile::where('device_id', $requestDeviceId)->first();
+        if (!$device && !$request->filled('user_id')) {
+            $matches = SrDeviceProfile::where('install_id', $requestDeviceId)->limit(2)->get();
+            if ($matches->count() > 1) return ApiResponse::adminError('安装 ID 对应多台设备，请指定设备 ID');
+            $device = $matches->first();
+        }
         if (!$device) return ApiResponse::adminError('设备不存在', 404);
+        if ($request->filled('user_id') && (int)$device->user_id !== (int)$request->input('user_id')) {
+            return ApiResponse::adminError('设备不属于该账号，请刷新列表', 409);
+        }
 
         $admin = $request->input('user');
         $userId = $device->user_id;
@@ -763,7 +799,9 @@ class SmartRouteController extends Controller
             'cooldown_until' => $device->cooldown_until,
         ];
 
-        DB::transaction(function () use ($device, $userId, $deviceId) {
+        $changed = DB::transaction(function () use ($device, $userId, $deviceId) {
+            if (!SrDeviceProfile::whereKey($device->id)->where('user_id', $userId)
+                ->where('device_id', $deviceId)->lockForUpdate()->first()) return false;
             $now = time();
 
             $device->status = 0;
@@ -772,7 +810,9 @@ class SmartRouteController extends Controller
 
             SrDeviceProfile::purgeTelemetryData($userId, $deviceId);
             UserDevice::where('user_id', $userId)->where('device_id', $deviceId)->update(['status' => 0, 'updated_at' => $now]);
+            return true;
         });
+        if (!$changed) return ApiResponse::adminError('设备归属已变更，请刷新列表', 409);
 
         SrAuditLog::log(
             'device.force_unbind',
@@ -940,7 +980,7 @@ class SmartRouteController extends Controller
     public function purgeUnbound(Request $request)
     {
         $request->validate([
-            'user_id' => 'nullable|integer',
+            'user_id' => 'nullable|integer|min:1',
             'device_id' => 'nullable|string',
             'reason' => 'nullable|string|max:200',
             'dry_run' => 'nullable|boolean',
@@ -958,55 +998,32 @@ class SmartRouteController extends Controller
         $srQuery = SrDeviceProfile::query()->where('status', 0);
         $userDevQuery = UserDevice::query()->where('status', 0);
 
-        if ($deviceId) {
-            $srQuery->where(function ($q) use ($deviceId) {
-                $q->where('device_id', $deviceId)
-                    ->orWhere('install_id', $deviceId);
-            });
+        if ($deviceId !== null && $deviceId !== '') {
+            // 单个设备的物理删除只按设备 ID 定位，不能顺带删除同名安装 ID。
+            $srQuery->where('device_id', $deviceId);
             $userDevQuery->where('device_id', $deviceId);
+            if (!$userId) {
+                // 老版管理页只传 device_id。绑定表只保证账号内唯一。
+                $owners = UserDevice::where('device_id', $deviceId)->pluck('user_id')
+                    ->concat(SrDeviceProfile::where('device_id', $deviceId)->pluck('user_id'))->unique();
+                if ($owners->count() > 1) return ApiResponse::adminError('设备涉及多个账号，请指定账号 ID');
+                $userId = $owners->first();
+            }
         }
         if ($userId) {
             $srQuery->where('user_id', $userId);
             $userDevQuery->where('user_id', $userId);
         }
 
-        $srDevices = $srQuery->get();
-        $userDevCount = (clone $userDevQuery)->count();
-        if ($srDevices->isEmpty() && $userDevCount === 0) {
-            return response(['data' => ['sr_purged' => 0, 'user_devices_purged' => 0]]);
-        }
-
-        // 安全闸门：筛选条件 + 预估影响数量
         $criteria = ['user_id' => $userId, 'device_id' => $deviceId, 'scope' => $deviceId ? 'single_device' : 'account'];
-        $affected = $srDevices->count() + $userDevCount;
-        $guard = $this->guardDestructive($request, 'purge_unbound', $criteria, $affected);
-        if ($guard !== null) {
-            return $guard;
-        }
-
-        $srPurged = 0;
-        $userDevicesPurged = 0;
-        $purgedDeviceIds = [];
-
-        DB::transaction(function () use ($srDevices, $userDevQuery, &$srPurged, &$userDevicesPurged, &$purgedDeviceIds) {
-            foreach ($srDevices as $d) {
-                $uid = $d->user_id;
-                $did = $d->device_id;
-                SrTrustProfile::where('user_id', $uid)->where('device_id', $did)->delete();
-                SrProviderGrant::where('user_id', $uid)->where('device_id', $did)->delete();
-                SrClientSession::where('user_id', $uid)->where('device_id', $did)->delete();
-                SrBehaviorDailyAgg::where('user_id', $uid)->where('device_id', $did)->delete();
-                $purgedDeviceIds[] = ['device_id' => $did, 'user_id' => (int)$uid];
-                $d->delete();
-                $srPurged++;
-            }
-            $userDevicesPurged = $userDevQuery->delete();
-        });
+        $result = $this->purgeDeviceRows($request, 'purge_unbound', $criteria, $srQuery, $userDevQuery);
+        if (!is_array($result)) return $result;
+        [$srPurged, $userDevicesPurged, , $purgedDeviceIds, $firstId] = $result;
 
         SrAuditLog::log(
             'device.purge_unbound',
             $deviceId ? 'device_profile' : 'user',
-            $deviceId ? ($srDevices->first()->id ?? null) : $userId,
+            $deviceId ? $firstId : $userId,
             null,
             [
                 'sr_purged' => $srPurged,
@@ -1014,7 +1031,7 @@ class SmartRouteController extends Controller
                 'scope' => $deviceId ? 'single_device' : 'account',
                 'criteria' => $criteria,
                 'purged_devices' => array_slice($purgedDeviceIds, 0, 200),
-                'purged_devices_total' => count($purgedDeviceIds),
+                'purged_devices_total' => $srPurged,
             ],
             $request->input('reason') ?: '清理已解绑设备',
             $admin['id'] ?? null,
@@ -1050,117 +1067,45 @@ class SmartRouteController extends Controller
         $admin = $request->input('user');
         $reason = $request->input('reason') ?: ($mode === 'unbound' ? '一键清理所有已解绑设备' : '一键清理长期未活跃设备');
 
-        // 安全闸门：先按模式预估影响数量，再决定 dry-run / confirm token / 阈值拦截
         $days = (int)($request->input('inactive_days') ?: 15);
         $cutoff = time() - ($days * 86400);
         if ($mode === 'unbound') {
-            $estSr = SrDeviceProfile::where('status', 0)->count();
-            $estUser = UserDevice::where('status', 0)->count();
+            $sr = SrDeviceProfile::where('status', 0);
+            $quota = UserDevice::where('status', 0);
         } else {
-            $estSr = SrDeviceProfile::where('status', 1)
-                ->where(function ($q) use ($cutoff) {
-                    $q->where('last_active_at', '<', $cutoff)->orWhereNull('last_active_at');
-                })->count();
-            $estUser = UserDevice::where('status', 0)
-                ->where(function ($q) use ($cutoff) {
-                    $q->where('last_active_at', '<', $cutoff)->orWhereNull('last_active_at');
-                })->count();
+            // 只有确认超期才能清理。如果另外一张表仍活跃，或时间未知，保留该设备。
+            $sr = SrDeviceProfile::where('status', 1)->where('last_active_at', '>', 0)
+                ->where('last_active_at', '<', $cutoff)
+                ->whereNotExists(function ($q) use ($cutoff) {
+                    $q->selectRaw('1')->from('v2_user_devices as ud')
+                        ->whereColumn('ud.user_id', 'v2_sr_device_profiles.user_id')
+                        ->whereColumn('ud.device_id', 'v2_sr_device_profiles.device_id')
+                        ->where(function ($q) use ($cutoff) {
+                            $q->whereNull('ud.last_active_at')->orWhere('ud.last_active_at', '<=', 0)
+                                ->orWhere('ud.last_active_at', '>=', $cutoff);
+                        });
+                });
+
+            // 预览也包含即将解绑的名额记录，以及只有名额记录的老版本设备。
+            $quota = UserDevice::whereIn('status', [0, 1])->where('last_active_at', '>', 0)
+                ->where('last_active_at', '<', $cutoff)
+                ->whereNotExists(function ($q) use ($cutoff) {
+                    $q->selectRaw('1')->from('v2_sr_device_profiles as sr')
+                        ->whereColumn('sr.user_id', 'v2_user_devices.user_id')
+                        ->whereColumn('sr.device_id', 'v2_user_devices.device_id')
+                        ->where(function ($q) use ($cutoff) {
+                            $q->whereNull('sr.last_active_at')->orWhere('sr.last_active_at', '<=', 0)
+                                ->orWhere('sr.last_active_at', '>=', $cutoff)
+                                ->orWhere(function ($q) {
+                                    $q->where('sr.status', 0)->where('v2_user_devices.status', 1);
+                                });
+                        });
+                });
         }
         $criteria = ['mode' => $mode, 'inactive_days' => $mode === 'inactive' ? $days : null];
-        $guard = $this->guardDestructive($request, 'bulk_purge', $criteria, $estSr + $estUser);
-        if ($guard !== null) {
-            return $guard;
-        }
-
-        $srPurged = 0;
-        $userDevicesPurged = 0;
-        $unboundFirst = 0;
-
-        if ($mode === 'unbound') {
-            // 清理所有 status=0 的 SR 设备档案及关联数据
-            $srDevices = SrDeviceProfile::where('status', 0)->get();
-            DB::transaction(function () use ($srDevices, &$srPurged, &$userDevicesPurged) {
-                foreach ($srDevices as $d) {
-                    SrTrustProfile::where('user_id', $d->user_id)->where('device_id', $d->device_id)->delete();
-                    SrProviderGrant::where('user_id', $d->user_id)->where('device_id', $d->device_id)->delete();
-                    SrClientSession::where('user_id', $d->user_id)->where('device_id', $d->device_id)->delete();
-                    SrBehaviorDailyAgg::where('user_id', $d->user_id)->where('device_id', $d->device_id)->delete();
-                    $d->delete();
-                    $srPurged++;
-                }
-                // 同时物理删除 v2_user_devices 中所有 status=0 的记录（包括 SR 表中没有的旧设备）
-                $userDevicesPurged = UserDevice::where('status', 0)->delete();
-            });
-        } else {
-            // inactive：先把超过 N 天未活跃的 status=1 设备解绑，再清理
-            $days = (int)($request->input('inactive_days') ?: 15);
-            $cutoff = time() - ($days * 86400);
-
-            // 1) 清理 SR 表中超期未活跃的设备
-            $inactiveDevices = SrDeviceProfile::where('status', 1)
-                ->where(function ($q) use ($cutoff) {
-                    $q->where('last_active_at', '<', $cutoff)
-                        ->orWhereNull('last_active_at');
-                })
-                ->get();
-
-            DB::transaction(function () use ($inactiveDevices, $cutoff, &$srPurged, &$userDevicesPurged, &$unboundFirst) {
-                $now = time();
-                foreach ($inactiveDevices as $d) {
-                    // 先解绑
-                    $d->status = 0;
-                    $d->cooldown_until = $now;
-                    $d->save();
-                    UserDevice::where('user_id', $d->user_id)
-                        ->where('device_id', $d->device_id)
-                        ->update(['status' => 0, 'updated_at' => $now]);
-                    $unboundFirst++;
-
-                    // 再清理
-                    SrTrustProfile::where('user_id', $d->user_id)->where('device_id', $d->device_id)->delete();
-                    SrProviderGrant::where('user_id', $d->user_id)->where('device_id', $d->device_id)->delete();
-                    SrClientSession::where('user_id', $d->user_id)->where('device_id', $d->device_id)->delete();
-                    SrBehaviorDailyAgg::where('user_id', $d->user_id)->where('device_id', $d->device_id)->delete();
-                    $d->delete();
-                    $srPurged++;
-                }
-
-                // 2) 清理在 SR 表中没有「同账号」记录的超期未活跃设备
-                //    包括老版本 APP 从未在 SmartRoute 注册过的设备，以及 dev_* 串号记录
-                //    （该 ID 在 SR 表存在但属于其他账号）。
-                //
-                //    此前用 whereNotIn('device_id', 全表 device_id) 判定，只比 device_id
-                //    不比 user_id：串号记录的 ID 在 SR 表全局存在，会被整体排除，导致这类
-                //    占额度却在后台不可见的记录永远清不掉。改为 user_id + device_id 关联。
-                $orphanUserDevices = UserDevice::where('status', 1)
-                    ->where(function ($q) use ($cutoff) {
-                        $q->where('last_active_at', '<', $cutoff)
-                            ->orWhereNull('last_active_at');
-                    })
-                    ->whereNotExists(function ($sub) {
-                        $sub->select(DB::raw(1))
-                            ->from('v2_sr_device_profiles as sr')
-                            ->whereColumn('sr.user_id', 'v2_user_devices.user_id')
-                            ->whereColumn('sr.device_id', 'v2_user_devices.device_id');
-                    })
-                    ->get();
-
-                foreach ($orphanUserDevices as $ud) {
-                    $ud->status = 0;
-                    $ud->updated_at = $now;
-                    $ud->save();
-                    $unboundFirst++;
-                }
-
-                // 3) 物理删除 v2_user_devices 中所有 status=0 且超期的记录
-                $userDevicesPurged = UserDevice::where('status', 0)
-                    ->where(function ($q) use ($cutoff) {
-                        $q->where('last_active_at', '<', $cutoff)
-                            ->orWhereNull('last_active_at');
-                    })
-                    ->delete();
-            });
-        }
+        $result = $this->purgeDeviceRows($request, 'bulk_purge', $criteria, $sr, $quota);
+        if (!is_array($result)) return $result;
+        [$srPurged, $userDevicesPurged, $unboundFirst] = $result;
 
         SrAuditLog::log(
             'device.bulk_purge',
@@ -1173,7 +1118,7 @@ class SmartRouteController extends Controller
                 'user_devices_purged' => $userDevicesPurged,
                 'unbound_first' => $unboundFirst,
                 'criteria' => $criteria,
-                'estimated_affected' => $estSr + $estUser,
+                'estimated_affected' => $srPurged + $userDevicesPurged,
             ],
             $reason,
             $admin['id'] ?? null,
@@ -1188,6 +1133,67 @@ class SmartRouteController extends Controller
             'user_devices_purged' => $userDevicesPurged,
             'unbound_first' => $unboundFirst,
         ]]);
+    }
+
+    /**
+     * 清理预览与执行使用相同的查询。将两张表的主键绑定到确认令牌，
+     * 避免两次查询数量相同但设备已变。只删除事务内已锁定的行。
+     */
+    private function purgeDeviceRows(Request $request, string $operation, array $criteria, $sr, $quota)
+    {
+        // 清理不能解除管理员封禁，也不能删除另一张表仍显示绑定的历史记录。
+        $unboundOnly = ($criteria['mode'] ?? 'unbound') === 'unbound';
+        $sr->where('trust_level', '!=', 'blacklisted');
+        if ($unboundOnly) {
+            $sr->whereNotExists(function ($q) {
+                $q->selectRaw('1')->from('v2_user_devices as ud')
+                    ->whereColumn('ud.user_id', 'v2_sr_device_profiles.user_id')
+                    ->whereColumn('ud.device_id', 'v2_sr_device_profiles.device_id')
+                    ->where('ud.status', 1);
+            });
+        }
+        $quota->whereNotExists(function ($q) use ($unboundOnly) {
+            $q->selectRaw('1')->from('v2_sr_device_profiles as sr')
+                ->whereColumn('sr.user_id', 'v2_user_devices.user_id')
+                ->whereColumn('sr.device_id', 'v2_user_devices.device_id')
+                ->where(function ($q) use ($unboundOnly) {
+                    $q->where('sr.trust_level', 'blacklisted');
+                    if ($unboundOnly) $q->orWhere('sr.status', 1);
+                });
+        });
+        return DB::transaction(function () use ($request, $operation, $criteria, $sr, $quota) {
+            if (!$request->boolean('dry_run')) {
+                $sr->lockForUpdate();
+                $quota->lockForUpdate();
+            }
+            $columns = ['id', 'user_id', 'device_id', 'status'];
+            $profiles = $sr->orderBy('id')->get($columns);
+            $bindings = $quota->orderBy('id')->toBase()->get($columns);
+            $criteria['selection'] = hash('sha256', json_encode([$profiles, $bindings], JSON_THROW_ON_ERROR));
+            $guard = $this->guardDestructive($request, $operation, $criteria, $profiles->count() + $bindings->count());
+            if ($guard !== null) return $guard;
+
+            $unbound = [];
+            $sample = [];
+            foreach ($profiles as $row) {
+                $uid = (int)$row->user_id;
+                $did = $row->device_id;
+                if ($row->status) $unbound[$uid . ':' . $did] = true;
+                SrTrustProfile::where('user_id', $uid)->where('device_id', $did)->delete();
+                SrProviderGrant::where('user_id', $uid)->where('device_id', $did)->delete();
+                SrClientSession::where('user_id', $uid)->where('device_id', $did)->delete();
+                SrBehaviorDailyAgg::where('user_id', $uid)->where('device_id', $did)->delete();
+                if (count($sample) < 200) $sample[] = ['device_id' => $did, 'user_id' => $uid];
+                $row->delete(); // 触发 deleted 事件，清除设备认证缓存。
+            }
+            foreach ($bindings as $row) {
+                if ($row->status) $unbound[$row->user_id . ':' . $row->device_id] = true;
+            }
+            foreach ($bindings->pluck('id')->chunk(500) as $ids) {
+                UserDevice::whereIn('id', $ids)->delete();
+            }
+            return [$profiles->count(), $bindings->count(), count($unbound), $sample, $profiles->first()->id ?? null];
+        }, 3);
     }
 
     // ==================== 审计日志 ====================
@@ -1325,9 +1331,9 @@ class SmartRouteController extends Controller
             'actions.*' => 'string|max:50',
             'keep_actions' => 'nullable|array',
             'keep_actions.*' => 'string|max:50',
-            'start_date' => 'nullable|string|max:30',
-            'end_date' => 'nullable|string|max:30',
-            'before_days' => 'nullable|integer|min:0|max:3650',
+            'start_date' => 'nullable|date_format:Y-m-d',
+            'end_date' => 'nullable|date_format:Y-m-d',
+            'before_days' => 'nullable|integer|min:1|max:3650',
             'reason' => 'nullable|string|max:200',
             'dry_run' => 'nullable|boolean',
             'confirm_token' => 'nullable|string|max:80',
@@ -1339,6 +1345,9 @@ class SmartRouteController extends Controller
         $startDate = $request->input('start_date');
         $endDate = $request->input('end_date');
         $beforeDays = $request->input('before_days');
+        if ($startDate && $endDate && $startDate > $endDate) {
+            return ApiResponse::adminError('开始日期不能晚于结束日期');
+        }
 
         $build = function () use ($actions, $keepActions, $startDate, $endDate, $beforeDays) {
             $q = SrAuditLog::query();
@@ -1366,16 +1375,19 @@ class SmartRouteController extends Controller
         };
 
         // 至少要有一个收敛条件，禁止"无条件清空整张表"
-        if (empty($actions) && empty($keepActions) && !$startDate && !$endDate && ($beforeDays === null || $beforeDays === '')) {
+        if (empty($actions) && !$startDate && !$endDate && !$beforeDays) {
             return ApiResponse::adminError('请至少指定一个清理条件（操作类型 / 日期范围 / 保留最近天数），不允许无条件清空全部日志', 422);
         }
 
-        $affected = (clone $build())->count();
-        if ($affected === 0) {
+        $query = $build();
+        $range = (clone $query)->selectRaw('count(*) as n, max(id) as last_id')->toBase()->first();
+        $affected = (int)$range->n;
+        if ($affected === 0 && !$request->boolean('dry_run')) {
             return response(['data' => ['purged' => 0]]);
         }
 
         $criteria = [
+            'last_id' => (int)$range->last_id,
             'actions' => $actions,
             'keep_actions' => $keepActions,
             'start_date' => $startDate,
@@ -1390,7 +1402,7 @@ class SmartRouteController extends Controller
         // 分批物理删除，避免单条超大事务锁表
         $purged = 0;
         do {
-            $ids = (clone $build())->orderBy('id')->limit(5000)->pluck('id')->all();
+            $ids = (clone $query)->where('id', '<=', $range->last_id)->orderBy('id')->limit(5000)->pluck('id')->all();
             if (empty($ids)) {
                 break;
             }
@@ -1648,38 +1660,9 @@ class SmartRouteController extends Controller
         return ApiResponse::adminData($status);
     }
 
-    /**
-     * 签发进入 Horizon Dashboard 的一次性凭证
-     *
-     * 前端拿到 token 后跳转 /<secure_path>/horizon-auth?token=xxx，
-     * 页面路由会把 token 换成 HttpOnly cookie，再 302 到 /monitor。
-     * cookie/缓存任一过期都会被 HorizonServiceProvider 拒绝。
-     */
     public function grantHorizon(Request $request)
     {
-        $user = $request->input('user');
-        if (empty($user['id']) || empty($user['is_admin'])) {
-            return ApiResponse::adminError('未登录或无权限', 403);
-        }
-
-        // 与 v2board admin JWT 保持同寿命：最长 6 小时
-        $ttlSeconds = 6 * 3600;
-        $token = bin2hex(random_bytes(24));
-        $cacheKey = 'HORIZON_ADMIN_GRANT:' . hash('sha256', $token);
-        Cache::put($cacheKey, [
-            'admin_id' => (int) $user['id'],
-            'granted_at' => time(),
-            'ip' => $request->ip(),
-            'ua' => substr((string) $request->userAgent(), 0, 255),
-        ], $ttlSeconds);
-
-        $securePath = config('v2board.secure_path', config('v2board.frontend_admin_path', hash('crc32b', config('app.key'))));
-
-        return response(['data' => [
-            'token' => $token,
-            'expires_in' => $ttlSeconds,
-            'redirect' => '/' . trim($securePath, '/') . '/horizon-auth?token=' . $token,
-        ]]);
+        return \App\Services\HorizonAdminAccess::grant($request);
     }
 
     // ==================== 入口映射管理 ====================
@@ -1703,7 +1686,13 @@ class SmartRouteController extends Controller
         $servers = [];
         foreach ($serverTypes as $type => $modelClass) {
             if (!class_exists($modelClass)) continue;
-            $items = $modelClass::where('show', 1)->orderBy('sort', 'asc')->get();
+            try {
+                $items = $modelClass::where('show', 1)->orderBy('sort', 'asc')->get();
+            } catch (\Illuminate\Database\QueryException $e) {
+                // 部分旧站没有新协议表，只跳过明确缺表的情况。
+                if (($e->errorInfo[0] ?? null) !== '42S02') throw $e;
+                continue;
+            }
             foreach ($items as $item) {
                 $servers[] = [
                     'server_type' => $type,
@@ -1757,43 +1746,13 @@ class SmartRouteController extends Controller
      */
     public function ingressSave(Request $request)
     {
-        $request->validate([
-            'server_type' => 'required|in:vmess,trojan,shadowsocks,vless,hysteria,tuic,anytls,v2node',
-            'server_id' => 'required|integer',
-            'exposure_tier' => 'required|in:intl_only,public_intl,domestic_limited,domestic_sensitive',
-            'ingress_host' => 'nullable|string|max:255',
-            'ingress_port' => 'nullable|integer|min:1|max:65535',
-            'pool_id' => 'nullable|integer',
-            'remark' => 'nullable|string|max:200',
-        ]);
-
-        $poolId = $request->input('pool_id') ?: null;
-        $ingressHost = $request->input('ingress_host');
-        $serverType = $request->input('server_type');
-        $serverId = (int) $request->input('server_id');
-        // pool_id 与 ingress_host 至少其一：关联入口池（使用配置地址）或单值 host
-        if (empty($poolId) && empty($ingressHost)) {
-            return ApiResponse::adminError('请选择入口池或填写入口 host', 422);
+        if (!$request->filled('ingress_host') && !$request->filled('pool_id')) {
+            return ApiResponse::adminError('请选择入口池或填写入口地址');
         }
-
-        SrIngressMap::updateOrCreate(
-            [
-                'server_type' => $serverType,
-                'server_id' => $serverId,
-                'exposure_tier' => $request->input('exposure_tier'),
-            ],
-            [
-                'ingress_host' => $ingressHost ?? '',
-                'server_name' => SrIngressMap::resolveServerName($serverType, $serverId),
-                'ingress_port' => $request->input('ingress_port'),
-                'pool_id' => $poolId,
-                'status' => 1,
-                'remark' => $request->input('remark'),
-            ]
-        );
-        (new SmartRouteMetricsService())->bumpManifestGeneration();
-
-        return ApiResponse::adminData(true);
+        $request->merge(['mappings' => [$request->only([
+            'exposure_tier', 'ingress_host', 'ingress_port', 'pool_id', 'remark',
+        ])]]);
+        return $this->ingressBatchSave($request);
     }
 
     /**
@@ -1804,11 +1763,11 @@ class SmartRouteController extends Controller
         $request->validate([
             'server_type' => 'required|in:vmess,trojan,shadowsocks,vless,hysteria,tuic,anytls,v2node',
             'server_id' => 'required|integer',
-            'mappings' => 'required|array',
-            'mappings.*.exposure_tier' => 'required|in:intl_only,public_intl,domestic_limited,domestic_sensitive',
+            'mappings' => 'required|array|max:4',
+            'mappings.*.exposure_tier' => 'required|distinct|in:intl_only,public_intl,domestic_limited,domestic_sensitive',
             'mappings.*.ingress_host' => 'nullable|string|max:255',
             'mappings.*.ingress_port' => 'nullable|integer|min:1|max:65535',
-            'mappings.*.pool_id' => 'nullable|integer',
+            'mappings.*.pool_id' => 'nullable|integer|min:1',
             'mappings.*.remark' => 'nullable|string|max:200',
         ]);
 
@@ -1816,42 +1775,50 @@ class SmartRouteController extends Controller
         $serverId = (int) $request->input('server_id');
         $serverName = SrIngressMap::resolveServerName($serverType, $serverId);
 
-        $changed = false;
-        foreach ($request->input('mappings') as $mapping) {
-            $poolId = $mapping['pool_id'] ?? null;
-            $poolId = $poolId ?: null;
-            $ingressHost = $mapping['ingress_host'] ?? null;
-            // host 与 pool_id 都为空 → 清除该层映射
-            if (empty($ingressHost) && empty($poolId)) {
-                SrIngressMap::where('server_type', $serverType)
-                    ->where('server_id', $serverId)
-                    ->where('exposure_tier', $mapping['exposure_tier'])
-                    ->delete();
-                $changed = true;
-                continue;
+        if ($serverName === '') return ApiResponse::adminError('节点不存在，请刷新节点列表', 404);
+
+        $mappings = $request->input('mappings');
+        foreach ($mappings as $mapping) {
+            $host = trim((string)($mapping['ingress_host'] ?? ''));
+            if ($host !== '' && !SettingsService::validIngressHost($host)) {
+                return ApiResponse::adminError('入口地址需填写域名或 IP，端口请单独填写');
             }
-            SrIngressMap::updateOrCreate(
-                [
+            if ($host === '' && empty($mapping['pool_id']) && !empty($mapping['ingress_port'])) {
+                return ApiResponse::adminError('指定端口时，请同时选择入口池或填写入口地址');
+            }
+        }
+
+        $result = DB::transaction(function () use ($mappings, $serverType, $serverId, $serverName) {
+            $ids = array_unique(array_filter(array_column($mappings, 'pool_id')));
+            if ($ids && SrIngressPool::whereIn('id', $ids)->where('status', 1)
+                ->lockForUpdate()->pluck('id')->count() !== count($ids)) {
+                return ApiResponse::adminError('所选入口池已停用或不存在，请刷新后重选');
+            }
+            foreach ($mappings as $mapping) {
+                $key = [
                     'server_type' => $serverType,
                     'server_id' => $serverId,
                     'exposure_tier' => $mapping['exposure_tier'],
-                ],
-                [
-                    'ingress_host' => $ingressHost ?? '',
+                ];
+                $poolId = $mapping['pool_id'] ?? null;
+                $host = trim((string)($mapping['ingress_host'] ?? ''));
+                if ($host === '' && !$poolId) {
+                    SrIngressMap::where($key)->delete();
+                    continue;
+                }
+                SrIngressMap::updateOrCreate($key, [
+                    'ingress_host' => $host,
                     'server_name' => $serverName,
                     'ingress_port' => $mapping['ingress_port'] ?? null,
                     'pool_id' => $poolId,
                     'status' => 1,
                     'remark' => $mapping['remark'] ?? null,
-                ]
-            );
-            $changed = true;
-        }
-
-        if ($changed) {
-            (new SmartRouteMetricsService())->bumpManifestGeneration();
-        }
-
+                ]);
+            }
+            return null;
+        }, 3);
+        if ($result !== null) return $result;
+        (new SmartRouteMetricsService())->bumpManifestGeneration();
         return ApiResponse::adminData(true);
     }
 
@@ -1874,6 +1841,8 @@ class SmartRouteController extends Controller
     public function poolList(Request $request)
     {
         $pools = SrIngressPool::orderBy('status', 'desc')->orderBy('name')->get();
+        $counts = SrIngressMap::whereNotNull('pool_id')->selectRaw('pool_id, COUNT(*) AS cnt')
+            ->groupBy('pool_id')->pluck('cnt', 'pool_id');
         return response(['data' => $pools->map(fn($p) => [
             'id' => $p->id,
             'name' => $p->name,
@@ -1881,6 +1850,7 @@ class SmartRouteController extends Controller
             'port' => $p->port,
             'remark' => $p->remark,
             'status' => $p->status,
+            'mapping_count' => (int)($counts[$p->id] ?? 0),
         ])]);
     }
 
@@ -1914,11 +1884,17 @@ class SmartRouteController extends Controller
             'host' => trim((string)$request->input('host')),
             'port' => $request->input('port'),
             'remark' => $request->input('remark'),
-            'status' => $request->input('status', 1),
+            'status' => $request->input('status') ?? 1,
         ];
 
+        if (!SettingsService::validIngressHost($data['host'])) {
+            return ApiResponse::adminError('入口池地址需填写域名或 IP，端口请单独填写');
+        }
         if ($id) {
-            SrIngressPool::where('id', $id)->update($data);
+            $pool = SrIngressPool::find($id);
+            if (!$pool) return ApiResponse::adminError('入口池不存在，请刷新列表', 404);
+            $pool->fill($data)->save();
+            (new SmartRouteMetricsService())->bumpManifestGeneration();
         } else {
             SrIngressPool::create($data);
         }
@@ -1927,13 +1903,20 @@ class SmartRouteController extends Controller
     }
 
     /**
-     * 入口池删除（仅删池条目，不影响已写入映射表的快照）
+     * 入口映射动态读取池地址，删除前必须解除引用。
      */
     public function poolDelete(Request $request)
     {
         $request->validate(['id' => 'required|integer']);
-        SrIngressPool::where('id', $request->input('id'))->delete();
-        return ApiResponse::adminData(true);
+        return DB::transaction(function () use ($request) {
+            $pool = SrIngressPool::whereKey($request->input('id'))->lockForUpdate()->first();
+            if (!$pool) return ApiResponse::adminError('入口池不存在，请刷新列表', 404);
+            if (SrIngressMap::where('pool_id', $pool->id)->exists()) {
+                return ApiResponse::adminError('此入口池仍被节点引用，请先解除映射', 409);
+            }
+            $pool->delete();
+            return ApiResponse::adminData(true);
+        }, 3);
     }
 
     // ==================== 自定义规则（Provider Package）====================
@@ -1942,8 +1925,7 @@ class SmartRouteController extends Controller
      * Provider Package 列表
      *
      * 运营在此维护各 exposure_tier 的"自定义规则"内容（mihomo rules / provider payload）。
-     * buildPayload() 按 tier 取 enabled=1 的包，命中多个时取第一条，故列表按 tier + id 排序，
-     * 让"生效中"的那条一目了然。
+     * 同一层级的规则包按 ID 顺序合并。只检查 YAML 结构，不保证客户端执行成功。
      */
     public function providerPackageList(Request $request)
     {
@@ -1954,7 +1936,6 @@ class SmartRouteController extends Controller
 
         $packages = $query->orderBy('exposure_tier')->orderBy('id')->get();
 
-        // 同一 tier 下所有 enabled=1 的包都会被合并下发，故全部标记为"生效中"（与 buildPayload 的 mergedForTier 一致）。
         return ApiResponse::adminData($packages->map(fn($p) => [
             'id' => $p->id,
             'name' => $p->name,
@@ -1965,19 +1946,47 @@ class SmartRouteController extends Controller
             'payload_sha256' => $p->payload_sha256,
             'version' => $p->version,
             'enabled' => (int)$p->enabled,
-            'is_effective' => (int)$p->enabled === 1,
+            'validation_error' => $error = $this->packageError((string)$p->payload),
+            'is_effective' => (int)$p->enabled === 1 && $error === null,
             'updated_at' => $p->updated_at ? date('Y-m-d H:i:s', $p->updated_at) : null,
             'created_at' => $p->created_at ? date('Y-m-d H:i:s', $p->created_at) : null,
         ])->values());
     }
 
-    // 下一块：providerPackageSave
+    private function packageError(string $payload): ?string
+    {
+        try {
+            $data = \Symfony\Component\Yaml\Yaml::parse(trim($payload));
+        } catch (\Symfony\Component\Yaml\Exception\ParseException $e) {
+            return 'YAML 格式有误，请检查缩进与引号';
+        }
+        if (!is_array($data) || (empty($data['rules']) && empty($data['rule-providers']))) {
+            return '规则包必须包含非空的 rules 或 rule-providers';
+        }
+        $rules = $data['rules'] ?? [];
+        if (!is_array($rules) || array_values($rules) !== $rules) {
+            return 'rules 必须是字符串列表';
+        }
+        foreach ($rules as $rule) {
+            if (!is_string($rule) || trim($rule) === '') {
+                return 'rules 中每项都必须是非空字符串';
+            }
+        }
+        $providers = $data['rule-providers'] ?? [];
+        if (!is_array($providers)) return 'rule-providers 必须是按名称组织的配置';
+        foreach ($providers as $name => $definition) {
+            if (!is_string($name) || trim($name) === '' || !is_array($definition)
+                || array_values($definition) === $definition) {
+                return 'rule-providers 中每项都需要名称和配置';
+            }
+        }
+        return null;
+    }
 
     /**
      * 保存 Provider Package（创建 / 更新）
      *
-     * 校验：exposure_tier 枚举、payload 非空、name 非空。允许同一 tier 存在多条，
-     * 但 buildPayload() 只会取 enabled=1 的第一条，因此前端会标注"生效中"的那条。
+     * 启用前校验可合并的 YAML 结构。允许停用、暂存有误的配置。
      * 保存后 version 用时间戳自增（rules-YmdHis），并同步 payload_sha256，供 config/check 的
      * rules_version 联动感知更新；同时 bumpManifestGeneration 让 provider payload 版本化缓存天然失效。
      */
@@ -1995,6 +2004,9 @@ class SmartRouteController extends Controller
         $payload = (string)$request->input('payload');
         if (trim($payload) === '') {
             return ApiResponse::adminError('规则内容（payload）不能为空', 422);
+        }
+        if ((int)$request->input('enabled', 1) === 1 && ($error = $this->packageError($payload)) !== null) {
+            return ApiResponse::adminError($error);
         }
 
         $id = $request->input('id');
