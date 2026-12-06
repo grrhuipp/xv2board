@@ -168,8 +168,20 @@ final class BehaviorTrustScorer
 
         // ===== 扣分 =====
         $burstiMax = (float)($cfg['upgrade_domestic_limited']['burstiness_ratio_max'] ?? 0.65);
-        if ($dlAvgBurst > $burstiMax) {
-            $p = (int)(($dlAvgBurst - $burstiMax) * 30);
+        // Tier eligibility below deliberately retains the original daily mean.
+        $evidence = (new BurstinessEvidence())->assess($userId, $deviceId, $aggDl);
+        $scoreBurst = $dlAvgBurst;
+        if (!$evidence['active']) {
+            $reasons[] = 'burstiness_legacy';
+        } elseif (!$evidence['samples']) {
+            $scoreBurst = 0;
+            $reasons[] = 'burstiness_insufficient: samples=0';
+        } else {
+            $scoreBurst = $evidence['ratio'];
+            $reasons[] = sprintf('burstiness_evidence: samples=%d, ratio=%.4F', $evidence['samples'], $scoreBurst);
+        }
+        $p = (int)(($scoreBurst - $burstiMax) * 30);
+        if ($p > 0) {
             $score -= $p;
             $reasons[] = 'burstiness_penalty: -' . $p;
         }
