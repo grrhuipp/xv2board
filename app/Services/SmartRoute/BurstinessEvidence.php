@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace App\Services\SmartRoute;
 
 use App\Models\SmartRoute\SrClientSession;
-use Illuminate\Support\Facades\DB;
 
 /**
  * Score-only evidence. A short session fits in a single five-minute window
@@ -45,7 +44,9 @@ final class BurstinessEvidence
         if (!$checkActivation) return $legacy;
         // A derived text column could inherit a different connection collation
         // than the stored device ID. Keep byte equality without casting an index.
-        $idParam = DB::connection()->getDriverName() === 'mysql' ? 'CAST(? AS BINARY)' : '?';
+        $session = new SrClientSession();
+        $connection = $session->getConnection();
+        $idParam = $connection->getDriverName() === 'mysql' ? 'CAST(? AS BINARY)' : '?';
         if (!SrClientSession::where('user_id', $userId)
             ->whereRaw("device_id = $idParam", [$deviceId])
             ->whereBetween('created_at', [$this->activeFrom, $now])
@@ -58,14 +59,14 @@ final class BurstinessEvidence
 
         $samples = $days = 0;
         $sum = 0.0;
-        $table = (new SrClientSession())->getTable();
+        $table = $session->getTable();
         // Build small, parameterized device/day ranges. PHP supplies the same
         // midnight boundaries as the aggregate writer, regardless of DB time
         // zone. Never fetch session history or apply a date function to an index.
         foreach (array_chunk($pairs, 128) as $chunk) {
             $ranges = "SELECT $idParam AS dev, ? AS lo, ? AS hi"
                 . str_repeat(" UNION ALL SELECT $idParam, ?, ?", count($chunk) - 1);
-            $rows = DB::query()->fromRaw("($ranges) AS ranges", array_merge(...$chunk))
+            $rows = $connection->query()->fromRaw("($ranges) AS ranges", array_merge(...$chunk))
                 ->join($table . ' as s', function ($join) {
                     $join->on('s.device_id', '=', 'ranges.dev')
                         ->on('s.started_at', '>=', 'ranges.lo')
