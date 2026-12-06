@@ -477,6 +477,9 @@
             <div class="card">
                 <h2 class="section-title">首次打开 App 时</h2>
                 <p class="text-sm text-gray-600 mb-4">当 App 请求节点清单并标记为首次打开时，服务端会下发以下策略。实际执行取决于 App 版本。</p>
+                @if (config('v2board.app_name') === '旧巷')
+                <p class="notice">旧巷 Windows 1.3.6（构建 91）没有上报首次打开标记。该版本的测速也未使用这里下发的节点上限、检测窗口和手动检测权限。</p>
+                @endif
                 <div class="grid grid-cols-1 lg:grid-cols-3 gap-4">
                     <label class="block min-w-0">
                         <span class="label">自动检测节点上限（个）</span>
@@ -494,7 +497,7 @@
                         </select>
                     </label>
                 </div>
-                <p class="hint">常规请求最多自动检测 6 个可见节点，服务端不授权手动全量检测。</p>
+                <p class="hint">常规请求下发的自动检测上限为 6 个可见节点，手动全量检测权限为禁止。客户端需要支持这些限制才能生效。</p>
             </div>
             <div class="card">
                 <h2 class="section-title">每次打开都适用</h2>

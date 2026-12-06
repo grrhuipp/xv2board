@@ -156,7 +156,9 @@ try {
     check($call('device/account-list?search=example.invalid')['total'] === 2, 'Email search missed legacy account');
     check($call('device/account-list?search=legacy-device&trust_level=trusted')['total'] === 0, 'Legacy account matched a trust filter');
     check($call('overview')['total_devices'] === 4, 'Overview device count');
-    foreach (['device/list', 'device/account-list', 'device/detail?device_id=target', '/stat/getAppAudience?days=7'] as $path) $call($path);
+    foreach (['device/list', 'device/account-list', '/stat/getAppAudience?days=7'] as $path) $call($path);
+    $detail = 'device/detail?device_id=target';
+    check(($call($detail)['device']['status'] ?? null) === 1, 'Bound device detail must report integer status 1');
     $target = ['device_id' => 'target', 'user_id' => $member->id, 'reason' => 'QA'];
     $wrongOwner = ['user_id' => $user->id] + $target;
     $call('device/adjust-trust', $wrongOwner + $layer + ['trust_level' => 'blacklisted'], 409);
@@ -181,6 +183,7 @@ try {
     check(DB::table('v2_sr_device_profiles')->where('device_id', 'blocked')->exists(), 'Cleanup removed a ban');
     check(DB::table('v2_sr_device_profiles')->whereIn('device_id', ['recent', 'unknown'])->count() === 2, 'Unsafe inactive cleanup');
     $call('device/force-unbind', $target);
+    check(($call($detail)['device']['status'] ?? null) === 0, 'Unbound device detail must report integer status 0');
     $call('device/force-unbind', ['device_id' => 'recent', 'reason' => 'QA']);
     DB::table('v2_user_devices')->insert([
         'user_id' => $user->id, 'device_id' => 'target', 'status' => 0, 'created_at' => $old, 'updated_at' => $old,

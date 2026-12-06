@@ -479,6 +479,7 @@ class SmartRouteController extends Controller
                 'id' => $device->id,
                 'device_id' => $device->device_id,
                 'user_id' => $device->user_id,
+                'status' => (int)$device->status,
                 'user_email' => $user->email ?? '-',
                 'platform' => $device->platform,
                 'os_version' => $device->os_version,
