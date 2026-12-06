@@ -10,8 +10,8 @@ use App\Models\SmartRoute\SrBehaviorDailyAgg;
 use App\Models\SmartRoute\SrDeviceProfile;
 use App\Models\SmartRoute\SrTrustProfile;
 use App\Models\SmartRoute\SrAuditLog;
-use App\Models\StatUser;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Redis;
 
 /**
  * 遥测数据摄入服务
@@ -237,14 +237,8 @@ final class TelemetryIngestService
     public function aggregateAndScore(int $userId, string $deviceId, string $sessionId, string $aggDate, bool $isNewSession): void
     {
         $session = SrClientSession::where('session_id', $sessionId)->first();
-        if (!$session) {
+        if (!$session || (int)$session->user_id !== $userId || (string)$session->device_id !== $deviceId) {
             return;
-        }
-
-        // 交叉校验：对比服务端流量记录
-        if ($this->crossValidateTraffic($userId, $session)) {
-            $session->telemetry_suspicious = 1;
-            $session->save();
         }
 
         $this->rebuildDailyAgg($userId, $deviceId, $session);
@@ -252,37 +246,77 @@ final class TelemetryIngestService
         if ($isNewSession) {
             (new BehaviorTrustScorer())->evaluateAndUpdate($userId, $deviceId);
         }
+        $this->reviewTraffic($session);
     }
 
-    /**
-     * 交叉校验：对比服务端流量记录与客户端上报
-     */
-    private function crossValidateTraffic(int $userId, SrClientSession $session): bool
+    // Members are database row IDs, never device credentials. Keep co-hosted
+    // panels isolated even when the Redis connection has no brand prefix.
+    private function pendingTrafficKey(): string
     {
-        if (!(int)config('smartroute.telemetry.cross_validate_with_server', 1)) {
-            return false;
+        return 'smartroute:traffic-review:v1:' . hash('sha256', base_path() . '|' . DB::connection()->getDatabaseName());
+    }
+
+    /** Returns true if the review is deferred. Never lower a score or ban a device. */
+    public function reviewTraffic(SrClientSession $session, ?int $now = null): bool
+    {
+        $policy = new TrafficRiskPolicy();
+        $review = $policy->assess($session, $now);
+        if ($review['state'] === 'pending') {
+            Redis::connection()->zadd($this->pendingTrafficKey(), $review['retry_at'], (string)$session->id);
+            return true;
         }
+        if ($review['state'] !== 'over') return false;
 
-        $threshold = (float)config('smartroute.telemetry.suspicious_deviation_threshold', 0.5);
+        // Serialize alerts for this account, without taking a billing/user lock.
+        // The marker locates the review in the UI. It cannot attribute the
+        // account's excess to one connection or to every participating device.
+        DB::transaction(function () use ($policy, $session, $now) {
+            $uid = (int)$session->user_id;
+            SrClientSession::where('user_id', $uid)->orderBy('id')->lockForUpdate()->first(['id']);
+            $current = SrClientSession::whereKey($session->id)->where('user_id', $uid)->lockForUpdate()->first();
+            if (!$current) return;
+            $review = $policy->assess($current, $now);
+            if ($review['state'] !== 'over') return;
+            $key = hash('sha256', "traffic.account_excess|$uid|{$review['first_day']}|{$review['end_exclusive']}");
+            if (SrAuditLog::where('request_id', $key)->exists()) return;
+            // Do not change raw counts, update timestamps or earlier flags.
+            DB::table('v2_sr_client_sessions')->where('id', $current->id)
+                ->where('telemetry_suspicious', 0)->update(['telemetry_suspicious' => 1]);
+            SrAuditLog::log('traffic.account_excess', 'user', $uid, null, [
+                'first_day' => date('Y-m-d', $review['first_day']),
+                'last_day' => date('Y-m-d', $review['end_exclusive'] - 1),
+                'session_count' => $review['session_count'],
+                'client_bytes' => $review['client_bytes'],
+                'server_bytes' => $review['server_bytes'],
+                'threshold' => $review['threshold'],
+                'review_session_row' => (int)$current->id,
+            ], '账号累计上报超过同期节点流量上限，需核对节点统计。不能据此判断哪台设备异常。', null, 'system', $key);
+        }, 3);
+        return false;
+    }
 
-        // 从 v2_stat_user 获取服务端记录的今日流量
-        $today = strtotime('today');
-        $serverStat = StatUser::where('user_id', $userId)
-            ->where('record_at', '>=', $today)
-            ->selectRaw('SUM(u) as total_up, SUM(d) as total_down')
-            ->first();
-
-        if (!$serverStat || ($serverStat->total_up == 0 && $serverStat->total_down == 0)) {
-            return false;
+    /** Run from the existing hourly task. An interrupted pass leaves unprocessed IDs queued. */
+    public function reviewPendingTraffic(?int $now = null): int
+    {
+        $now = $now ?? time();
+        $redis = Redis::connection();
+        $key = $this->pendingTrafficKey();
+        $ids = $redis->zrangebyscore($key, '-inf', (string)$now, ['limit' => [0, 500]]);
+        $done = 0;
+        foreach ($ids as $id) {
+            try {
+                $session = SrClientSession::find((int)$id);
+                if (!$session || !$this->reviewTraffic($session, $now)) {
+                    $redis->zrem($key, (string)$id);
+                    $done++;
+                }
+            } catch (\Throwable $error) {
+                // A bad row must not starve unrelated reviews or block scoring.
+                $redis->zadd($key, $now + 3600, (string)$id);
+                report($error);
+            }
         }
-
-        $clientTotal = $session->effective_bytes_up + $session->effective_bytes_down;
-        $serverTotal = ($serverStat->total_up ?? 0) + ($serverStat->total_down ?? 0);
-
-        if ($serverTotal == 0) return false;
-
-        $deviation = abs($clientTotal - $serverTotal) / max($serverTotal, 1);
-        return $deviation > $threshold;
+        return $done;
     }
 
     /**

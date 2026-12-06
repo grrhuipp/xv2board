@@ -4,6 +4,7 @@ namespace App\Console\Commands;
 
 use App\Models\SmartRoute\SrDeviceProfile;
 use App\Services\SmartRoute\BehaviorTrustScorer;
+use App\Services\SmartRoute\TelemetryIngestService;
 use App\Services\SmartRoute\Enums\ExposureTier;
 use Illuminate\Console\Command;
 
@@ -14,6 +15,13 @@ class SmartRouteReEvaluate extends Command
 
     public function handle()
     {
+        try {
+            $reviewed = (new TelemetryIngestService())->reviewPendingTraffic();
+            if ($reviewed) $this->info("已复核 {$reviewed} 条流量记录");
+        } catch (\Throwable $error) {
+            report($error);
+            $this->warn('流量复核暂时失败，待下次重试');
+        }
         $scorer = new BehaviorTrustScorer();
         $upgraded = 0;
         $downgraded = 0;

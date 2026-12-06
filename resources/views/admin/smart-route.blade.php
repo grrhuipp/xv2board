@@ -686,11 +686,12 @@
                         </select>
                     </label>
                     <label class="block min-w-0">
-                        <span class="label">可疑偏差阈值（0–1）</span>
+                        <span class="label">累计超报阈值（0–1）</span>
                         <input type="number" class="input-field" x-model.number="cfg.telemetry.suspicious_deviation_threshold" min="0" max="1" step="any" required :disabled="!Number(cfg.telemetry.cross_validate_with_server)">
                     </label>
                 </div>
-                <p class="hint">将单次会话流量与账号当天总流量比较。偏差超限时标记该会话可疑，同日多次连接也可能触发。</p>
+                <p class="hint">按账号合计各设备已结束的会话，与同期节点记录的原始流量比较。跨日连接按覆盖的自然日合计。填 0.5 表示累计上报高出节点记录 50% 以上才预警。少报不触发。</p>
+                <p class="hint">当天超限会在最后一天结束 1 小时后由定时任务复核。节点统计不足时不作异常判断。告警记在审计日志，同一账号、同一时段只提醒一次，不自动封禁设备。</p>
                 <p class="text-sm text-gray-600 border-t mt-4 pt-3"><strong>暂未生效</strong>　服务端可接收会话结束上报，无法强制 App 上报。</p>
             </div>
             <div class="card">
@@ -1030,12 +1031,13 @@
                             </div>
                             <div class="bg-gray-50 rounded-lg p-3">
                                 <div class="font-bold text-sm mb-2 text-gray-700">最近会话 (20条)</div>
+                                <p class="hint mb-2">流量标记仅供复核。新告警请查看审计日志中的“账号累计流量超额”。旧标记保留，不能据此认定单台设备异常。</p>
                                 <div class="overflow-x-auto" style="max-height:240px;overflow-y:auto">
                                     <table class="w-full text-xs">
                                         <thead class="sticky top-0 bg-gray-50"><tr class="text-gray-400 border-b">
                                             <th class="pb-1 pr-1 text-left">类型</th><th class="pb-1 pr-1 text-left">网络</th>
                                             <th class="pb-1 pr-1 text-right">时长(秒)</th><th class="pb-1 pr-1 text-right">↓MB</th><th class="pb-1 pr-1 text-right">↑MB</th>
-                                            <th class="pb-1 pr-1 text-left">开始</th>
+                                            <th class="pb-1 pr-1 text-left">开始</th><th class="pb-1 pr-1 text-left">流量标记</th>
                                         </tr></thead>
                                         <tbody>
                                             <template x-for="s in (detailData?.recent_sessions||[])" :key="s.session_id">
@@ -1046,6 +1048,7 @@
                                                     <td class="py-0.5 pr-1 text-right" x-text="(s.effective_bytes_down/1048576).toFixed(1)"></td>
                                                     <td class="py-0.5 pr-1 text-right" x-text="(s.effective_bytes_up/1048576).toFixed(1)"></td>
                                                     <td class="py-0.5 pr-1" x-text="(s.started_at||'').substring(5)"></td>
+                                                    <td class="py-0.5 pr-1" x-text="Number(s.telemetry_suspicious)?'待复核':'—'"></td>
                                                 </tr>
                                             </template>
                                         </tbody>
@@ -1110,6 +1113,7 @@
                             <option value="device.register">设备注册</option>
                             <option value="device.user_unbind">用户解绑设备</option>
                             <option value="device.force_unbind">管理员解绑设备</option>
+                            <option value="traffic.account_excess">账号累计流量超额</option>
                             <option value="device.reset_account">重置账号设备登录</option>
                             <option value="device.purge_unbound">清理已解绑设备</option>
                             <option value="device.bulk_purge">批量清理设备</option>
@@ -1137,14 +1141,21 @@
                     <template x-for="l in auditLogs" :key="l.id">
                         <div class="grid grid-cols-1 md:grid-cols-4 gap-x-4 gap-y-2 py-3 border-t text-sm">
                             <div>
-                                <strong :title="l.action" x-text="l.action_label||l.action||'-'"></strong>
+                                <strong :title="l.action" x-text="l.action==='traffic.account_excess'?'账号累计流量超额':(l.action_label||l.action||'-')"></strong>
                                 <div class="text-xs text-gray-500" x-text="l.created_at"></div>
                             </div>
                             <div>
                                 <span x-text="l.operator_label || ((l.operator_type||'') + (l.operator_id?'#'+l.operator_id:''))"></span>
                                 <div class="text-xs text-gray-500" x-text="'目标 · ' + (l.target_label || ((l.target_type||'') + ' #' + (l.target_id||'')))"></div>
                             </div>
-                            <div class="text-xs">
+                            <template x-if="l.action==='traffic.account_excess' && l.after">
+                                <div class="text-xs">
+                                    <div class="text-gray-500" x-text="l.after.first_day+' 至 '+l.after.last_day+' · '+l.after.session_count+' 次连接'"></div>
+                                    <div x-text="'App 上报 '+Number(l.after.client_bytes).toLocaleString()+' 字节'"></div>
+                                    <div x-text="'节点记录 '+Number(l.after.server_bytes).toLocaleString()+' 字节 · 阈值 '+Math.round(l.after.threshold*100)+'%'"></div>
+                                </div>
+                            </template>
+                            <div class="text-xs" x-show="l.action!=='traffic.account_excess' || !l.after">
                                 <div class="text-gray-500" x-text="'变更前 · ' + (l.before_label||'—')"></div>
                                 <div class="mt-1" x-text="'变更后 · ' + (l.after_label||'—')"></div>
                             </div>
