@@ -12,6 +12,12 @@ async function main(url,tokenFile,mode) {
     const write=mode==='--lab-write';
     const browser=await chromium.launch({channel:process.env.BROWSER_CHANNEL || 'msedge'});
     try {
+        const guest=await browser.newPage();
+        await guest.goto(url);
+        await guest.getByRole('link',{name:'去主后台登录 ↗'}).waitFor();
+        assert.equal(await guest.locator('[role=alert]:visible').count(),0);
+        assert.ok(await guest.locator('.kpis').isHidden());
+        await guest.close();
         const p=await browser.newPage({viewport:{width:1440,height:920}});
         p.setDefaultTimeout(12000);
         let calls=[], errors=[], saves=[], fault='';

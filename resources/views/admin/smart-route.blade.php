@@ -34,7 +34,7 @@
                 <h1 x-text="page.name"></h1>
                 <p x-text="page.note"></p>
             </div>
-            <div class="head-actions" x-show="['overview','runtime','audience'].includes(tab)">
+            <div class="head-actions" x-show="!needsLogin && ['overview','runtime','audience'].includes(tab)">
                 <select class="input-field" aria-label="统计范围" x-show="tab==='audience'" x-model.number="days" @change="read('audience')">
                     <option value="0">不限时间</option>
                     <option value="7">近 7 天</option><option value="30">近 30 天</option><option value="90">近 90 天</option>
@@ -43,6 +43,15 @@
                 <button class="btn-back" @click="refresh()" :disabled="requests.some(k=>reads[k]?.loading)">↻ 刷新数据</button>
             </div>
         </header>
+        <section class="card" x-show="needsLogin" aria-label="管理员登录">
+            <h2>请先使用管理员账号登录</h2>
+            <p class="text-sm text-gray-600 mt-2 mb-4">登录后返回本页，重新加载即可查看数据。</p>
+            <div class="flex flex-wrap gap-2">
+                <a class="btn-primary" :href="'/'+securePath" target="_blank" rel="noopener">去主后台登录 ↗</a>
+                <button type="button" class="btn-back" @click="location.reload()">已登录，重新加载</button>
+            </div>
+        </section>
+        <div x-show="!needsLogin">
         <template x-for="k in requests" :key="k">
             <div>
                 <div role="alert" class="notice error" x-show="reads[k]?.error">
@@ -1435,6 +1444,7 @@
             </div>
         </fieldset>
 
+        </div>
     </main>
 </div><!-- end x-data -->
 
@@ -1442,6 +1452,7 @@
 function smartRoute() {
     return {
         tab: 'overview',
+        needsLogin: false,
         loaded: false,
         saving: false,
         securePath: @json($secure_path),
@@ -1552,7 +1563,10 @@ function smartRoute() {
 
         async apiFetch(path, method='GET', body) {
             const auth = this.getAuthData();
-            if (!auth) throw new Error('请先返回主后台登录，再重试。');
+            if (!auth) {
+                this.needsLogin = true;
+                throw new Error('请先返回主后台登录，再重试。');
+            }
             const controller = new AbortController();
             const timeout = setTimeout(()=>controller.abort(), 45000);
             try {
