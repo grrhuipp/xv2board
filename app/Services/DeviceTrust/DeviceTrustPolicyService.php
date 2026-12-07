@@ -45,6 +45,9 @@ class DeviceTrustPolicyService
             if ($old['revision'] !== $expectedRevision) {
                 throw new HttpException(409, '设置已被其他管理员更新，请重新读取后再保存');
             }
+            if ($settings['enabled'] || $settings['entries'] !== $old['settings']['entries']) {
+                (new LegacyIngressExposure())->check($settings['entries']);
+            }
             if ($old['settings'] === $settings) {
                 return $old;
             }

@@ -200,6 +200,53 @@ class DeviceTrustPolicyTest extends TestCase
         $this->get($url)->assertNotFound();
     }
 
+    public function test_protected_entries_are_separate_from_subscriptions_and_legacy_app_routes(): void
+    {
+        $this->migrate();
+        DB::unprepared('CREATE TABLE v2_server_vmess (id INTEGER PRIMARY KEY, show INTEGER, group_id TEXT, host TEXT, port TEXT);
+            CREATE TABLE v2_sr_ingress_map (status INTEGER, server_type TEXT, server_id INTEGER, exposure_tier TEXT,
+                ingress_host TEXT, ingress_port INTEGER, pool_id INTEGER);
+            CREATE TABLE v2_sr_ingress_pool (id INTEGER PRIMARY KEY, status INTEGER, host TEXT, port INTEGER);');
+        DB::table('v2_server_vmess')->insert([
+            ['id'=>1, 'show'=>1, 'group_id'=>'[30]', 'host'=>'PUBLIC.example.test.', 'port'=>'1440-1449'],
+            ['id'=>2, 'show'=>1, 'group_id'=>'[31]', 'host'=>'second.example.test', 'port'=>'443'],
+            ['id'=>3, 'show'=>0, 'group_id'=>'[30]', 'host'=>'hidden.example.test', 'port'=>'1445'],
+            ['id'=>4, 'show'=>1, 'group_id'=>'[]', 'host'=>'nogroup.example.test', 'port'=>'1445'],
+        ]);
+        DB::table('v2_sr_ingress_map')->insert([
+            ['status'=>1,'server_type'=>'vmess','server_id'=>1,'exposure_tier'=>'intl_only',
+                'ingress_host'=>'legacy-low.example.test','ingress_port'=>null,'pool_id'=>null],
+            ['status'=>1,'server_type'=>'vmess','server_id'=>1,'exposure_tier'=>'domestic_sensitive',
+                'ingress_host'=>'overridden.example.test','ingress_port'=>411,'pool_id'=>1],
+        ]);
+        DB::table('v2_sr_ingress_pool')->insert(['id'=>1, 'status'=>1, 'host'=>'[2001:db8::1]', 'port'=>444]);
+        config(['smartroute.global_ingress'=>['fallback_enabled'=>true,'intl_only_host'=>'fallback.example.test']]);
+
+        $settings = $this->service->adminSettings()['settings'];
+        $settings['enabled'] = true;
+        $entry = ['tier'=>'L3', 'node_id'=>7, 'host'=>'', 'port'=>0, 'sni'=>null];
+        foreach ([['public.example.test',1440], ['public.example.test',1449], ['legacy-low.example.test',1445],
+            ['2001:0db8::1',444], ['fallback.example.test',443]] as [$host, $port]) {
+            $settings['entries'] = [array_replace($entry, compact('host', 'port'))];
+            $this->postSnapshot($settings, 0)->assertStatus(422);
+            self::assertSame(0, $this->service->adminSettings()['revision']);
+        }
+        $revision = 0;
+        foreach ([['public.example.test',1450], ['overridden.example.test',411], ['hidden.example.test',1445],
+            ['nogroup.example.test',1445], ['fallback.example.test',1445]] as [$host, $port]) {
+            $settings['entries'] = [array_replace($entry, compact('host', 'port'))];
+            $this->postSnapshot($settings, $revision++)->assertOk();
+        }
+
+        // Operators can still disable the pilot after an independent legacy edit.
+        DB::table('v2_server_vmess')->where('id',2)->update(['port'=>'1445']);
+        $this->postSnapshot($settings, $revision)->assertStatus(422);
+        $settings['enabled'] = false;
+        $this->postSnapshot($settings, $revision)->assertOk();
+        $settings['enabled'] = true;
+        $this->postSnapshot($settings, $revision + 1)->assertStatus(422);
+    }
+
     public function test_rating_detail_is_exact_install_and_admin_only(): void
     {
         $install = str_repeat('f', 64);

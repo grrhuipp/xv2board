@@ -29,7 +29,7 @@ use App\Models\User;
  */
 final class VisibleNodeResolver
 {
-    private const SERVER_MODELS = [
+    public const SERVER_MODELS = [
         'vmess' => ServerVmess::class,
         'trojan' => ServerTrojan::class,
         'shadowsocks' => ServerShadowsocks::class,
