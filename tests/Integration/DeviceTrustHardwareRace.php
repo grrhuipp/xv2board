@@ -2,7 +2,8 @@
 
 declare(strict_types=1);
 
-// Two authenticated accounts and separate PHP processes contend for one synthetic attested identity.
+// Pass --android to exercise client-reported device matching without an independent attestor.
+use App\Models\UserDevice;
 use App\Services\DeviceTrust\DeviceHardwareIdentityService;
 use App\Services\DeviceTrust\NodeCredentialService;
 use Illuminate\Contracts\Console\Kernel;
@@ -49,13 +50,16 @@ function digestKey(string $pair): string
 
 function makeProof($service, int $account, string $pair, string $issuer): array
 {
-    $input = ['public_key' => base64_encode(sodium_crypto_sign_publickey($pair)), 'provider' => 'fixture'];
+    $input = ['public_key' => base64_encode(sodium_crypto_sign_publickey($pair)), 'provider' => TEST_PROVIDER];
     $challenge = $service->challenge($account, $input);
     $subject = hash('sha256', 'synthetic-physical-device');
     $signed = $challenge['message'] . "\n" . $subject;
-    return $input + ['subject' => $subject, 'challenge_id' => $challenge['challenge_id'],
-        'signature' => base64_encode(sodium_crypto_sign_detached($signed, sodium_crypto_sign_secretkey($pair))),
-        'attestor_signature' => base64_encode(sodium_crypto_sign_detached($signed, sodium_crypto_sign_secretkey($issuer)))];
+    $proof = $input + ['subject' => $subject, 'challenge_id' => $challenge['challenge_id'],
+        'signature' => base64_encode(sodium_crypto_sign_detached($signed, sodium_crypto_sign_secretkey($pair)))];
+    if (TEST_PROVIDER === 'fixture') {
+        $proof['attestor_signature'] = base64_encode(sodium_crypto_sign_detached($signed, sodium_crypto_sign_secretkey($issuer)));
+    }
+    return $proof;
 }
 
 function verifyGrants($node, array $credentials, int $generation, int $start, int $cut, string $owner): void
@@ -83,14 +87,17 @@ function ackCurrent($nodes): array
 verify(app()->environment('testing') && DB::connection()->getDriverName() === 'mysql'
     && in_array(DB::connection()->getConfig('host'), ['127.0.0.1','localhost'], true)
     && str_starts_with(DB::connection()->getDatabaseName(), 'qa_'), 'Use a fresh private loopback MySQL qa_ database');
-$mode = $argv[1] ?? 'parent';
+$android = in_array('--android', $argv, true);
+define('TEST_PROVIDER', $android ? 'android_ssaid_v1' : 'fixture');
+$mode = ($argv[1] ?? null) === '--android' ? 'parent' : ($argv[1] ?? 'parent');
 $dir = $argv[2] ?? sys_get_temp_dir() . '/dve-race-' . bin2hex(random_bytes(12));
 const STARTED = 1800000000;
 const CUT = STARTED + 10;
 Carbon::setTestNow(Carbon::createFromTimestamp(CUT));
-config(['cache.default' => 'array', 'device_trust.enabled' => true, 'device_trust.test_user_ids' => [11,22],
+config(['cache.default' => 'array', 'device_trust.enabled' => true, 'device_trust.test_user_ids' => [11,22,33,44],
     'device_trust.nodes' => [7 => ['token' => str_repeat('t', 40)]],
-    'device_trust_hardware.enabled' => true, 'device_trust_hardware.site_id' => 'race.example']);
+    'device_trust_hardware.enabled' => true, 'device_trust_hardware.site_id' => 'race.example',
+    'device_trust_hardware.android_ssaid_recovery' => $android]);
 $hardware = app(DeviceHardwareIdentityService::class);
 if ($mode === 'worker') {
     $account = (int)$argv[3];
@@ -117,6 +124,9 @@ DB::statement('CREATE TABLE v2_user (id INT PRIMARY KEY, u INT DEFAULT 0, d INT 
     banned INT DEFAULT 0, expired_at INT NULL, speed_limit INT DEFAULT 0, device_limit INT DEFAULT 1, group_id INT DEFAULT 2)');
 DB::statement('CREATE TABLE v2_user_devices (id INT AUTO_INCREMENT PRIMARY KEY, user_id INT, device_id VARCHAR(128), status INT,
     UNIQUE KEY account_seat(user_id,device_id)) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci');
+if ($android) {
+    DB::statement('ALTER TABLE v2_dt_hw_keys MODIFY install_id CHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL');
+}
 DB::statement('CREATE TABLE v2_server_v2node (id INT PRIMARY KEY, protocol VARCHAR(16), group_id JSON)');
 DB::table('v2_server_v2node')->insert(['id' => 7, 'protocol' => 'vless', 'group_id' => '[2]']);
 
@@ -151,6 +161,9 @@ try {
             array_push($cmd, '-d', 'extension=com_dotnet');
         }
         array_push($cmd, __FILE__, 'worker', $dir, (string)$account);
+        if ($android) {
+            $cmd[] = '--android';
+        }
         $worker = new Process($cmd, dirname(__DIR__, 2));
         $worker->setTimeout(40);
         $worker->start();
@@ -187,6 +200,37 @@ try {
     }
     verify(DB::table('v2_user_devices')->count() === 2, 'Recovery consumed extra seats');
     echo "PASS MySQL concurrent recovery, two accounts at quota, one winner, two historical grant cutoffs, fresh subsequent recovery\n";
+    if ($android) {
+        // A first login to another account during reinstall goes through that account's ordinary seat admission.
+        $newInstall = sodium_crypto_sign_keypair();
+        DB::table('v2_user')->insert(['id' => 33]);
+        try {
+            $hardware->bind(33, makeProof($hardware, 33, $newInstall, $issuer));
+            throw new RuntimeException('Unbound new account admitted without a seat');
+        } catch (HttpException $e) {
+            verify($e->getStatusCode() === 409 && $e->getMessage() === 'hardware_new_seat_required', 'Expected ordinary admission');
+        }
+        verify(!DB::table('v2_user_devices')->where('user_id', 33)->exists(), 'Hardware proof allocated a slot');
+        $oldSeat = UserDevice::query()->where('user_id', 22);
+        DeviceHardwareIdentityService::revokeMatching($oldSeat);
+        DB::table('v2_user_devices')->where('user_id', 22)->update(['status' => 0]);
+        DB::table('v2_user_devices')->insert(['user_id' => 33, 'device_id' => digestKey($newInstall), 'status' => 1]);
+        $crossAccount = $hardware->bind(33, makeProof($hardware, 33, $newInstall, $issuer));
+        verify($crossAccount['device_id'] === $dve && $crossAccount['state'] === 'recovered', 'New account failed to rejoin device history');
+        verify(DB::table('v2_dt_credentials')->where('user_id', 11)->value('generation') === 4, 'Live account did not rotate');
+        verify(DB::table('v2_dt_credentials')->where('user_id', 22)->where('generation', 3)->whereNotNull('revoked_at')->exists(),
+            'Recovery revived revoked account credential');
+        // Account 44 removed a seat under an intermediate installation. That alias still prevents fresh admission.
+        DB::table('v2_user')->insert(['id' => 44]);
+        DB::table('v2_user_devices')->insert(['user_id' => 44, 'device_id' => digestKey($contenders[$winner]), 'status' => 0]);
+        try {
+            $hardware->bind(44, makeProof($hardware, 44, sodium_crypto_sign_keypair(), $issuer));
+            throw new RuntimeException('Inactive historical seat admitted');
+        } catch (HttpException $e) {
+            verify($e->getStatusCode() === 403 && $e->getMessage() === 'hardware_seat_unavailable', 'Intermediate alias was overlooked');
+        }
+        echo "PASS Android mixed collations, cross-account enrollment, revocation and historical inactive alias\n";
+    }
 } finally {
     foreach ($workers as $worker) {
         if ($worker->isRunning()) {
