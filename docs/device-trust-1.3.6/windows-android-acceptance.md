@@ -20,7 +20,7 @@ Windows 试点 App `edd4a60`、面板 `587df60` 与 V2Node `dd5e446` 在独立�
 
 两份上报都来自节点 5，归属原账号 8。网关收到 Laravel 的真实 HTTP 200 后才把回执交还节点。第二次手机传输结束后冻结的两笔上报与设备用量逐笔一致。2 个流量任务和 4 个统计任务完成后，费率 2 的 MySQL 套餐计数从 800／8,000 增至 1,180／8,752，再次结算保持不变，对照账号的计数也保持原值。身份及评级由隔离 SQLite 面板处理，同版本的 Laravel 账务实例连接独立 Redis 和 MySQL。
 
-手机整轮验收的 SHA-256 为 `dba4057dc05ad5615d1cc3356bf89766db5f2d28e26f620e96c7ae966940ebd5`，两笔原始收据为 `d0bc9bca80daa28e4aacf173e2d4ab52d84e743e3deb9f8f581a2117183b1a1b`，实时结算记录为 `caf91842ce2cb04c8ac73331f5b2bfea03bd8a53b55c4499bed7b081418cc8d4`。
+App 项目在 `codex/device-trust-pilot-136` 提交 `a5e2200` 归档了真机步骤和两笔收据的复核方法。手机整轮验收的 SHA-256 为 `dba4057dc05ad5615d1cc3356bf89766db5f2d28e26f620e96c7ae966940ebd5`，两笔原始收据为 `d0bc9bca80daa28e4aacf173e2d4ab52d84e743e3deb9f8f581a2117183b1a1b`。实时结算记录为 `caf91842ce2cb04c8ac73331f5b2bfea03bd8a53b55c4499bed7b081418cc8d4`，关闭全部测试服务后的账务报告为 `b3732b6aafc766a42cd52f92e5ae2514bdf28144a8a7ff037cb6c40fca85606a`。
 
 ## 2026-12-07 首轮验收
 
