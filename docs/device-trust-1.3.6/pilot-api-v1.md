@@ -4,6 +4,22 @@
 
 ## 测试站准备
 
+### 1.3.5 已登录安装的试点迁移
+
+隔离面板完成新增迁移表的数据库迁移，并显式开启 `DEVICE_TRUST_LEGACY_MIGRATION=true`。在旧客户端已完成 SmartRoute 注册、切换新版前，对已列入试点的测试账号运行 `php artisan device-trust:freeze-legacy <账号ID>`。命令在账号锁内冻结当时已有的活跃设备行、同账号同 canonical `dev_*` 的活跃 SmartRoute 档案和已登记 Ed25519 公钥。每个账号只冻结一次；重复执行保留第一次的结果，包括空快照。此流程信任切换前原站的设备注册记录。无对应档案、有效旧密钥或完整绑定的安装无法自动迁移。
+
+客户端沿用旧账号的 token 和原测试站。向既有 challenge 请求添加 `legacy_device_id`。从返回的 `data.account_id`（十进制字符串）、`email` 和 `account_uuid_sha256`（小写账号 UUID 的 UTF-8 SHA-256）校验本地账号和试点范围。两把密钥分别对同一 UTF-8 消息签名，五行之间使用 LF，末尾无换行。
+
+```text
+XV2B-DEVICE-MIGRATE-V1
+<account_id>
+<legacy_device_id>
+<SHA-256 of raw new public key, lowercase hex>
+<challenge_id>
+```
+
+config 沿用 `public_key/challenge_id/signature`，另发相同的 `legacy_device_id` 和旧密钥的 `legacy_signature`（Base64）。202、Retry-After、节点 ACK、租约和计量沿用下文约定。两把密钥同时验证成功后，该凭证关联冻结的原设备行。这两个接口均不创建或重新激活设备。数据库账号锁串行化同一旧槽位的认领，同一新指纹可重试；另一把新密钥不能覆盖它。显式解绑或撤销后，旧槽位稍后重新绑定也不能复活已撤销的迁移凭证。
+
 本轮隔离的是新接口的签发与用量归属。旧登录响应仍携带旧订阅配置；当前设备未匹配时，旧下发逻辑可能选中同账号另一台活跃设备的档案。即使测试 App 忽略这段响应，能够查看响应的人仍能读取它。因此当前仅使用独立合成账号与测试线路。接入真实存量账号前，需要覆盖旧登录内嵌配置、订阅、清单、provider 和缓存的授权，并与原机兼容待遇一起验收。
 
 1. 使用独立测试库、测试 APP_KEY 和现有 XV2B 基表。运行 `php artisan migrate --path=database/migrations/2026_12_07_000001_create_device_trust_pilot.php` 建立六张 `v2_dt_*` 表。测试数据库需与线上隔离。

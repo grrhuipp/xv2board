@@ -6,6 +6,7 @@ $nodes = json_decode((string)env('DEVICE_TRUST_TEST_NODES', '{}'), true);
 $ids = explode(',', (string)env('DEVICE_TRUST_TEST_USER_IDS', ''));
 
 return [
+    'legacy_migration' => env('DEVICE_TRUST_LEGACY_MIGRATION', false) === true,
     'enabled' => env('DEVICE_TRUST_ENABLED', false) === true,
     'test_user_ids' => array_values(array_unique(array_map('intval', array_filter(
         array_map('trim', $ids),

@@ -15,7 +15,8 @@ final class DeviceTrustAppController extends Controller
     public function challenge(Request $request, InstallCredentialService $service): JsonResponse
     {
         return $this->respond($request, function (int $userId) use ($request, $service) {
-            return ['code' => 'ok', 'data' => $service->challenge($userId, $request->input('public_key'))];
+            return ['code' => 'ok', 'data' => $service->challenge($userId, $request->input('public_key'),
+                $request->input('legacy_device_id'))];
         });
     }
 
@@ -23,7 +24,8 @@ final class DeviceTrustAppController extends Controller
     {
         return $this->respond($request, function (int $userId) use ($request, $service) {
             return $service->config($userId, $request->input('public_key'),
-                $request->input('challenge_id'), $request->input('signature'));
+                $request->input('challenge_id'), $request->input('signature'),
+                $request->input('legacy_device_id'), $request->input('legacy_signature'));
         });
     }
 

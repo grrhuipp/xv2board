@@ -82,6 +82,9 @@ class UserDevice extends Model
             'device_id' => $deviceInfo['device_id']
         ]);
 
+        if ($device->exists && (int)$device->status !== 1) {
+            \App\Services\DeviceTrust\LegacyMigrationService::revoke($userId, $deviceId);
+        }
         $device->fill([
             'device_name' => $deviceInfo['device_name'] ?? null,
             'device_model' => $deviceInfo['device_model'] ?? null,
@@ -124,9 +127,16 @@ class UserDevice extends Model
      */
     public static function unbindDevice(int $userId, string $deviceId): bool
     {
-        return self::where('user_id', $userId)
-            ->where('device_id', $deviceId)
-            ->update(['status' => 0, 'updated_at' => time()]) > 0;
+        return self::deactivateMatching(self::where('user_id', $userId)->where('device_id', $deviceId)) > 0;
+    }
+
+    /** Reset frozen credentials atomically with explicit single-device or bulk unbinding. */
+    public static function deactivateMatching(\Illuminate\Database\Eloquent\Builder $devices): int
+    {
+        return \Illuminate\Support\Facades\DB::transaction(function () use ($devices) {
+            \App\Services\DeviceTrust\LegacyMigrationService::revokeMatching($devices);
+            return $devices->update(['status' => 0, 'updated_at' => time()]);
+        }, 3);
     }
 
     /**

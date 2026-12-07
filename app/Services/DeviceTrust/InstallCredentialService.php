@@ -15,17 +15,18 @@ final class InstallCredentialService
 {
     private const CHALLENGE_TTL = 120;
 
-    public function __construct(private NodeCredentialService $nodes)
+    public function __construct(private NodeCredentialService $nodes, private LegacyMigrationService $migration)
     {
     }
 
-    public function challenge(int $userId, $encodedPublicKey): array
+    public function challenge(int $userId, $encodedPublicKey, $legacyId = null): array
     {
         $key = $this->decode($encodedPublicKey, 32);
         $install = hash('sha256', $key);
 
-        return DB::transaction(function () use ($userId, $install) {
-            $this->lockBinding($userId, $install);
+        $this->validateLegacyId($legacyId);
+        return DB::transaction(function () use ($userId, $install, $legacyId) {
+            [$user, , $anchor] = $this->lockBinding($userId, $install, $legacyId);
             $now = Carbon::now()->timestamp;
             $challenges = DB::table('v2_dt_challenges')->where('user_id', $userId);
             (clone $challenges)->where('expires_at', '<=', $now)->delete();
@@ -35,16 +36,17 @@ final class InstallCredentialService
             $id = bin2hex(random_bytes(32));
             $expires = $now + self::CHALLENGE_TTL;
             DB::table('v2_dt_challenges')->insert([
-                'id' => $id, 'user_id' => $userId, 'install_id' => $install, 'expires_at' => $expires,
+                'id' => $id, 'user_id' => $userId, 'install_id' => $this->challengeScope($install, $legacyId, $anchor), 'expires_at' => $expires,
             ]);
             return [
                 'install_id' => $install, 'challenge_id' => $id,
-                'message' => $this->message($userId, $install, $id), 'expires_at' => $expires,
-            ];
+                'message' => $this->message($userId, $install, $id, $legacyId), 'expires_at' => $expires,
+            ] + ($legacyId === null ? [] : ['account_id' => (string)$userId,
+                'account_uuid_sha256' => hash('sha256', strtolower((string)$user->uuid)), 'email' => (string)$user->email]);
         }, 3);
     }
 
-    public function config(int $userId, $encodedPublicKey, $id, $encodedSignature): array
+    public function config(int $userId, $encodedPublicKey, $id, $encodedSignature, $legacyId = null, $encodedLegacySignature = null): array
     {
         $key = $this->decode($encodedPublicKey, 32);
         $signature = $this->decode($encodedSignature, 64);
@@ -52,34 +54,42 @@ final class InstallCredentialService
         if (!is_string($id) || !preg_match('/^[0-9a-f]{64}$/D', $id)) {
             throw new HttpException(422, 'invalid_challenge_id');
         }
-        if (!sodium_crypto_sign_verify_detached($signature, $this->message($userId, $install, $id), $key)) {
+        $this->validateLegacyId($legacyId);
+        $legacySignature = $legacyId === null ? null : $this->decode($encodedLegacySignature, 64);
+        $message = $this->message($userId, $install, $id, $legacyId);
+        if (!sodium_crypto_sign_verify_detached($signature, $message, $key)) {
             throw new HttpException(403, 'invalid_device_proof');
         }
 
-        return DB::transaction(function () use ($userId, $install, $id) {
-            $this->lockBinding($userId, $install);
+        return DB::transaction(function () use ($userId, $install, $id, $legacyId, $legacySignature, $message) {
+            [, $binding, $anchor, $credential] = $this->lockBinding($userId, $install, $legacyId);
+            if ($legacyId !== null && !sodium_crypto_sign_verify_detached($legacySignature, $message, base64_decode($anchor->public_key, true))) {
+                throw new HttpException(403, 'invalid_legacy_device_proof');
+            }
             // A conditional delete is the atomic, single-use claim. A new challenge is
             // required even when credentials have to wait for a node's first ACK.
             $used = DB::table('v2_dt_challenges')->where('id', $id)->where('user_id', $userId)
-                ->where('install_id', $install)->where('expires_at', '>', Carbon::now()->timestamp)->delete();
+                ->where('install_id', $this->challengeScope($install, $legacyId, $anchor))
+                ->where('expires_at', '>', Carbon::now()->timestamp)->delete();
             if ($used !== 1) {
                 throw new HttpException(409, 'challenge_unavailable');
             }
-            $credentials = DB::table('v2_dt_credentials')
-                ->where('user_id', $userId)->where('install_id', $install);
-            $credential = (clone $credentials)->lockForUpdate()->first();
             if (!$credential) {
+                if ($legacyId !== null && DB::table('v2_dt_credentials')->where('user_id', $userId)
+                    ->where('binding_device_id', $binding)->exists()) {
+                    throw new HttpException(409, 'legacy_binding_already_claimed');
+                }
                 $now = Carbon::now()->timestamp;
-                $credentials->insert([
+                DB::table('v2_dt_credentials')->insert([
                     'user_id' => $userId, 'install_id' => $install, 'generation' => 1,
-                    'binding_device_id' => $install,
+                    'binding_device_id' => $binding,
                     'protocol_secret' => Crypt::encryptString((string)Str::uuid()),
                     'created_at' => $now, 'updated_at' => $now,
                 ]);
                 // Commit the pending credential so node sync can discover it.
                 return $this->pending($install);
             }
-            if ($credential->revoked_at !== null || $credential->binding_device_id !== $install) {
+            if ($credential->revoked_at !== null || $credential->binding_device_id !== $binding) {
                 throw new HttpException(403, 'credential_revoked');
             }
 
@@ -109,28 +119,54 @@ final class InstallCredentialService
         }, 3);
     }
 
-    private function lockBinding(int $userId, string $install): void
+    private function lockBinding(int $userId, string $install, ?string $legacyId): array
     {
-        // Pilot clients bind this fingerprint through the ordinary authenticated login
-        // and its slot limit. Never create a slot, revive an unbound one or overwrite
-        // an existing installation key from this signing endpoint.
+        // All paths serialize on the owning account before inspecting its seats.
+        // The first migration targets a frozen canonical seat. Later renewals may
+        // discover the same seat from the credential already bound to this key.
         $user = User::where('id', $userId)->where('banned', 0)
             ->whereRaw('u + d < transfer_enable')
             ->where(function ($q) {
                 $q->whereNull('expired_at')->orWhere('expired_at', '>', Carbon::now()->timestamp);
-            })->lockForUpdate()->first(['id']);
+            })->lockForUpdate()->first($legacyId === null ? ['id'] : ['id', 'uuid', 'email']);
         if (!$user) {
             throw new HttpException(403, 'subscription_unavailable');
+        }
+        $credential = DB::table('v2_dt_credentials')->where('user_id', $userId)->where('install_id', $install)
+            ->lockForUpdate()->first();
+        $boundId = $legacyId ?? ($credential->binding_device_id ?? $install);
+        if ($credential && $credential->binding_device_id !== $boundId) {
+            throw new HttpException(403, 'credential_revoked');
+        }
+        if ($boundId !== $install) {
+            return [$user, $boundId, $this->migration->lockAnchor($userId, $boundId), $credential];
         }
         $binding = DB::table('v2_user_devices')->where('user_id', $userId)->where('device_id', $install)
             ->where('status', 1)->lockForUpdate()->first(['device_id']);
         if (!$binding || !hash_equals($install, (string)$binding->device_id)) {
             throw new HttpException(403, 'installation_not_bound');
         }
+        return [$user, $install, null, $credential];
     }
 
-    private function message(int $userId, string $install, string $id): string
+    private function validateLegacyId($legacyId): void
     {
+        if ($legacyId !== null && (!is_string($legacyId) || !LegacyMigrationService::validId($legacyId))) {
+            throw new HttpException(422, 'invalid_legacy_device');
+        }
+    }
+
+    private function challengeScope(string $install, ?string $legacyId, ?object $anchor): string
+    {
+        // Domain-separate nonce ownership while retaining the original 64-hex storage format.
+        return $legacyId === null ? $install : hash('sha256', implode("\n", ['migration', $install, $legacyId, $anchor->public_key]));
+    }
+
+    private function message(int $userId, string $install, string $id, ?string $legacyId): string
+    {
+        if ($legacyId !== null) {
+            return implode("\n", ['XV2B-DEVICE-MIGRATE-V1', (string)$userId, $legacyId, $install, $id]);
+        }
         return implode("\n", ['XV2B-DEVICE-CONFIG-V1', (string)$userId, $install, $id]);
     }
 

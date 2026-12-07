@@ -189,7 +189,7 @@ class NodeCredentialService
 
     private function eligible(ServerV2node $node): Builder
     {
-        return DB::table(self::CREDENTIALS . ' as c')
+        $eligible = DB::table(self::CREDENTIALS . ' as c')
             ->join('v2_user as u', 'u.id', '=', 'c.user_id')
             ->join('v2_user_devices as b', function ($join) {
                 $join->on('b.user_id', '=', 'c.user_id')->on('b.device_id', '=', 'c.binding_device_id');
@@ -202,6 +202,19 @@ class NodeCredentialService
             ->orderBy('c.id')
             ->select(['c.id', 'c.generation', 'c.user_id', 'c.install_id', 'c.binding_device_id',
                 'c.protocol_secret', 'u.expired_at', 'u.speed_limit', 'u.device_limit']);
+        return $eligible->where(function ($q) {
+            $q->whereColumn('c.binding_device_id', 'c.install_id');
+            if (config('device_trust.legacy_migration', false)) {
+                $q->orWhereExists(function ($a) {
+                    $a->selectRaw('1')->from('v2_dt_legacy_anchors as a')
+                        ->join('v2_sr_device_profiles as sr', 'sr.id', '=', 'a.profile_row')
+                        ->whereColumn('a.user_id', 'c.user_id')->whereColumn('a.device_id', 'c.binding_device_id')
+                        ->whereColumn('a.binding_row', 'b.id')->whereColumn('sr.user_id', 'a.user_id')
+                        ->whereColumn('sr.device_id', 'a.device_id')->whereColumn('sr.public_key', 'a.public_key')
+                        ->where('sr.status', 1)->whereNull('a.revoked_at');
+                });
+            }
+        });
     }
 
     private function digest(array $entries): string

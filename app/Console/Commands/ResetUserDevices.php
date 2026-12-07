@@ -57,7 +57,7 @@ class ResetUserDevices extends Command
             $query->where('last_active_at', '<', $cutoff);
         }
 
-        $cleared = $query->update(['status' => 0, 'updated_at' => time()]);
+        $cleared = UserDevice::deactivateMatching($query);
         $afterCount = UserDevice::getActiveDeviceCount($user->id);
 
         $this->info("用户: {$user->email} (ID: {$user->id})");
@@ -86,7 +86,7 @@ class ResetUserDevices extends Command
             $query->where('last_active_at', '<', $cutoff);
         }
 
-        $cleared = $query->update(['status' => 0, 'updated_at' => time()]);
+        $cleared = UserDevice::deactivateMatching($query);
         $remaining = UserDevice::where('status', 1)->count();
 
         $this->info("已清理设备数: {$cleared}");

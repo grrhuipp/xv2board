@@ -31,6 +31,10 @@ class SrDeviceProfile extends Model
         // status / public_key / trust_level 变化时失效设备认证缓存。
         // 排除 last_active_at 等高频但不影响鉴权的字段，避免 touch 也抖缓存。
         static::saved(function (self $device) {
+            if (!$device->wasRecentlyCreated && ($device->wasChanged('public_key')
+                || ($device->wasChanged('status') && (int)$device->status !== 1))) {
+                \App\Services\DeviceTrust\LegacyMigrationService::revoke((int)$device->user_id, (string)$device->device_id);
+            }
             if ($device->wasRecentlyCreated
                 || $device->wasChanged(['status', 'public_key', 'trust_level'])) {
                 DeviceAuthCacheService::forget((string)$device->device_id);
@@ -38,6 +42,7 @@ class SrDeviceProfile extends Model
         });
 
         static::deleted(function (self $device) {
+            \App\Services\DeviceTrust\LegacyMigrationService::revoke((int)$device->user_id, (string)$device->device_id);
             DeviceAuthCacheService::forget((string)$device->device_id);
         });
     }

@@ -110,6 +110,11 @@ class RegisterDeviceAction
         }
 
         $isNewForUser = !$oldDevice;
+        if ($oldDevice && !\App\Services\DeviceTrust\LegacyMigrationService::acceptsRegistration(
+            (int)$user->id, (string)$deviceId, $request->input('public_key')
+        )) {
+            return ApiResponse::srCode(SmartRouteCode::AUTH_SIGNATURE_INVALID);
+        }
 
         // 与 AppClient 统一使用套餐设备额度；device_limit <= 0 表示不限制。
         $maxDevices = self::resolveDeviceLimit($user->device_limit);
