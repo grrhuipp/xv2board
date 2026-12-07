@@ -169,7 +169,7 @@ final class InstallCredentialService
         }
         $proxy = [
             'type' => 'vless', 'name' => 'V2Node ' . (int)$node->id, 'server' => $host,
-            'port' => $port, 'network' => 'tcp', 'udp' => true,
+            'port' => $port, 'network' => 'tcp', 'udp' => false,
         ];
         if ((int)$node->tls === 1) {
             $sni = $cfg['l0_sni'] ?? $host;

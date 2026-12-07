@@ -95,6 +95,7 @@ final class DeviceTrustAppTest extends TestCase
         $this->mock(NodeCredentialService::class)->shouldReceive('readyNodes')->once()->andReturn([$node]);
         $result = $this->send('config', $this->proof())->assertOk()
             ->assertJsonPath('data.proxies.0.server', 'public.example.test')
+            ->assertJsonPath('data.proxies.0.udp', false)
             ->assertJsonPath('data.proxies.0.port', 8888)->assertJsonPath('data.tier', 'L0')
             ->assertJsonPath('data.valid_until', 1800000120);
         self::assertStringNotContainsString('origin.private', $result->getContent());
