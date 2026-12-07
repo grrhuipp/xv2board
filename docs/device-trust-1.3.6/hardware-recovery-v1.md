@@ -49,6 +49,7 @@ SUBJECT
 | --- | --- |
 | 403 `invalid_hardware_proof` | 两份签名中至少一份无法验证。 |
 | 403 `hardware_seat_unavailable` / `credential_revoked` | 原账号席位不可用，或凭证明令撤销。 |
+| 409 `hardware_new_seat_required` | 硬件和新安装的签名有效，当前账号有配额且首次为该安装申请席位。App 经现有账号设备登记流程取得席位后，重新申请挑战并绑定；仅返回该提示时不创建任何席位或凭证。已满额、曾解绑以及换绑其他持有者时不会给出此提示。 |
 | 409 `challenge_unavailable` / `hardware_holder_superseded` | 挑战已经消费、到期、归属不符，或该安装与挑战已被后续恢复取代。 |
 | 409 `install_already_associated` / `install_has_separate_history` / `hardware_duplicate_seat` | 新安装已归属于其他设备、已有独立历史，或存在重复活跃席位。 |
 | 422 `hardware_provider_unavailable` / `invalid_hardware_encoding` | 面板未启用该提供方，或签名、公钥编码无效。 |

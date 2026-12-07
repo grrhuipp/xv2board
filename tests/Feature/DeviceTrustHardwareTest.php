@@ -118,6 +118,27 @@ final class DeviceTrustHardwareTest extends TestCase
         return $sync['credentials'];
     }
 
+    public function test_new_enrollment_can_request_normal_admission_but_cannot_claim_a_full_or_revoked_seat(): void
+    {
+        $first = sodium_crypto_sign_keypair();
+        $this->send('hardware/bind', $this->proof($first))->assertStatus(409)->assertJsonPath('code', 'hardware_new_seat_required');
+        self::assertSame(0, DB::table('v2_user_devices')->count());
+        self::assertSame(0, DB::table('v2_dt_hw_devices')->count());
+        $this->seat(1, $first);
+        $this->send('hardware/bind', $this->proof($first))->assertOk()->assertJsonPath('data.state', 'registered');
+
+        // A new account on the already enrolled installation still needs its own seat.
+        $this->send('hardware/bind', $this->proof($first, 2), 2)->assertStatus(409)->assertJsonPath('code', 'hardware_new_seat_required');
+        $this->seat(2, $first);
+        $this->send('hardware/bind', $this->proof($first, 2), 2)->assertOk()->assertJsonPath('data.state', 'current');
+        $other = sodium_crypto_sign_keypair();
+        $this->send('hardware/bind', $this->proof($other, 1, hash('sha256', 'different physical device')))
+            ->assertForbidden()->assertJsonPath('code', 'hardware_seat_unavailable');
+        DB::table('v2_user_devices')->where('user_id', 1)->delete();
+        $this->send('hardware/bind', $this->proof($first))->assertForbidden()->assertJsonPath('code', 'hardware_seat_unavailable');
+        self::assertSame(1, DB::table('v2_user_devices')->count());
+    }
+
     public function test_hardware_recovery_reuses_full_seats_rotates_every_account_and_preserves_canonical_attribution(): void
     {
         $old = sodium_crypto_sign_keypair();

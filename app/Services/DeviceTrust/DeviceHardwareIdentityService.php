@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Services\DeviceTrust;
 
 use App\Models\User;
+use App\Models\UserDevice;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
@@ -172,6 +173,15 @@ final class DeviceHardwareIdentityService
         $ids = $credential ? [$credential->binding_device_id] : [$owner, $previous, $install];
         $rows = DB::table('v2_user_devices')->where('user_id', $userId)->whereIn('device_id', $ids)
             ->lockForUpdate()->get(['id','device_id','status'])->filter(static fn($s) => in_array($s->device_id, $ids, true));
+        // Only an attested first enrollment can proceed to ordinary quota admission.
+        // A former seat, revoked credential or attempt to replace another holder stays denied.
+        if ($rows->isEmpty() && !$credential && $install === $previous
+            && !DB::table(self::SEATS)->where('user_id', $userId)->where('owner_install_id', $owner)->exists()) {
+            $limit = (int)User::whereKey($userId)->value('device_limit');
+            if ($limit <= 0 || UserDevice::getActiveDeviceCount($userId) < $limit) {
+                throw new HttpException(409, 'hardware_new_seat_required');
+            }
+        }
         if ($rows->count() !== 1 || (int)$rows->first()->status !== 1) {
             throw new HttpException(403, 'hardware_seat_unavailable');
         }
