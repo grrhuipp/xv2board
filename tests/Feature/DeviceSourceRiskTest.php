@@ -166,6 +166,31 @@ final class DeviceSourceRiskTest extends TestCase
         self::assertCount(2, $risk->recentIncidents(self::OWNER));
     }
 
+    public function test_source_reports_for_a_removed_account_keep_evidence_without_rotating_or_limiting(): void
+    {
+        $this->sendSamples(7, [$this->sample('a', 'CN-BJ', 1, 7)])->assertOk();
+        $this->sendSamples(8, [$this->sample('b', 'CN-GD', 1, 7)])->assertOk();
+        self::assertSame(2, DB::table('v2_dt_credentials')->where('id', 1)->value('generation'));
+        foreach ([7, 8] as $node) {
+            $this->ack($node, $this->sync($node))->assertOk();
+        }
+        $this->time(40);
+        $this->sendSamples(7, [$this->sample('a', 'CN-BJ', 32, 39, 2)])->assertOk();
+        config(['device_trust.test_user_ids' => []]);
+        foreach ([7, 8] as $node) {
+            $this->ack($node, $this->sync($node))->assertOk();
+        }
+        $this->time(45);
+        $delayed = $this->sample('b', 'CN-GD', 32, 40, 2);
+        $this->sendSamples(8, [$delayed])->assertOk()->assertJsonPath('records_inserted', 1);
+        $this->sendSamples(8, [$delayed])->assertOk()->assertJsonPath('records_inserted', 0);
+        $this->sendSamples(8, [$this->sample('b', 'CN-GD', 39, 41, 2)])->assertStatus(422);
+        self::assertSame(4, DB::table('v2_dt_source_events')->count());
+        self::assertSame(1, DB::table('v2_dt_source_incidents')->count());
+        self::assertSame(2, DB::table('v2_dt_credentials')->where('id', 1)->value('generation'));
+        self::assertNull(app(DeviceSourceRiskService::class)->activeHold(self::OWNER));
+    }
+
     public function test_source_input_rejects_extra_fields_unsent_time_and_changed_receipts_atomically(): void
     {
         $r = $this->sample('a', 'CN-BJ', 1, 5);

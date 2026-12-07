@@ -213,7 +213,7 @@ class NodeCredentialService
             ->where('applied_at', '<=', $from)->where('lease_until', '>=', $to)->exists();
     }
 
-    /** Resolve against the actual historical lease, never the request's idea of account or install. */
+    /** Resolve historical use by the acknowledged lease, even after the account leaves the pilot. */
     public function resolveUsageCredential(int $nodeId, string $credentialId, int $generation, int $from, int $to): array
     {
         if (!ctype_digit($credentialId) || (string)(int)$credentialId !== $credentialId || (int)$credentialId < 1
@@ -226,7 +226,6 @@ class NodeCredentialService
             ->where('g.applied_at', '<=', $from)->where('g.lease_until', '>=', $to)
             ->where('c.created_at', '<=', $from)
             ->where(function ($q) use ($to) { $q->whereNull('c.revoked_at')->orWhere('c.revoked_at', '>=', $to); })
-            ->whereIn('c.user_id', (array)config('device_trust.test_user_ids', []))
             ->first(['c.user_id', 'c.install_id']);
         if (!$record) {
             $this->reject(422, 'credential_outside_grant');

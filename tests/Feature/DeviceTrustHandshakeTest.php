@@ -10,6 +10,7 @@ use Illuminate\Support\Facades\Bus;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Redis;
 use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Str;
 use Tests\TestCase;
 
 /** Executable contract for both clients. All identities and database contents are synthetic. */
@@ -364,6 +365,59 @@ class DeviceTrustHandshakeTest extends TestCase
         $ack();
         $this->requestConfig(41, $afterInactivity, true)->assertOk()->assertJsonPath('data.tier', 'L0')
             ->assertJsonPath('data.proxies.0.port', 10809);
+    }
+
+    public function test_removing_an_account_stops_signing_and_keeps_late_usage_through_the_last_ack(): void
+    {
+        $this->migratePilot();
+        config(['device_trust.enabled' => true]);
+        $pair = sodium_crypto_sign_keypair();
+        $install = hash('sha256', sodium_crypto_sign_publickey($pair));
+        foreach ([41, 42] as $account) {
+            DB::table('v2_user_devices')->insert(['user_id' => $account, 'device_id' => $install, 'status' => 1]);
+            $this->requestConfig($account, $pair)->assertStatus(202);
+        }
+        $sync = fn() => $this->postJson(self::NODE . 'sync', [], $this->nodeHeaders)->assertOk()->json();
+        $ack = fn(array $snapshot) => $this->postJson(self::NODE . 'ack', [
+            'revision' => $snapshot['revision'], 'digest' => $snapshot['digest'],
+            'loaded_count' => count($snapshot['credentials']),
+        ], $this->nodeHeaders);
+        $original = $sync();
+        $ack($original)->assertOk();
+        $removed = $this->requestConfig(41, $pair)->assertOk()->json('data.credential_id');
+        $retained = $this->requestConfig(42, $pair)->assertOk()->json('data.credential_id');
+        $pending = $sync();
+
+        Carbon::setTestNow(Carbon::createFromTimestamp(self::AT + 5));
+        config(['device_trust.test_user_ids' => [42]]);
+        foreach (['challenge', 'config'] as $route) {
+            $this->postJson($this->appPath . '/device-trust/' . $route, [], ['Authorization' => 'acct-41'])
+                ->assertNotFound()->assertJsonPath('code', 'feature_unavailable');
+        }
+        $ack($pending)->assertStatus(409)->assertJsonPath('error', 'snapshot_changed');
+        $next = $sync();
+        self::assertSame([42], array_column($next['credentials'], 'account_id'));
+        $ack($next)->assertOk();
+        $this->requestConfig(42, $pair)->assertOk()->assertJsonPath('data.credential_id', $retained);
+
+        Carbon::setTestNow(Carbon::createFromTimestamp(self::AT + 10));
+        $report = function ($credential, int $from, int $to) {
+            $sample = ['sample_id' => (string)Str::uuid(), 'credential_id' => (string)$credential,
+                'generation' => 1, 'protocol' => 'vless', 'started_at' => self::AT + $from, 'ended_at' => self::AT + $to,
+                'bytes_up' => 11, 'bytes_down' => 17, 'rule_version' => 1, 'observations' => []];
+            return ['schema_version' => 1, 'batch_id' => (string)Str::uuid(), 'records' => [$sample]];
+        };
+        $send = fn($batch) => $this->postJson(self::NODE . 'usage', $batch, $this->nodeHeaders);
+        $oldUsage = $report($removed, 1, 5);
+        $send($oldUsage)->assertOk()->assertJsonPath('records_inserted', 1);
+        $send($oldUsage)->assertOk()->assertJsonPath('duplicate', true)->assertJsonPath('records_inserted', 0);
+        $send($report($removed, 4, 6))->assertStatus(422)->assertJsonPath('error', 'credential_outside_grant');
+        $send($report($retained, 5, 9))->assertOk()->assertJsonPath('records_inserted', 1);
+        foreach ([41, 42] as $account) {
+            $row = DB::table('v2_dt_usage_records')->where('account_id', $account)->sole();
+            self::assertSame($install, $row->install_id);
+            self::assertSame(17, (int)$row->bytes_down);
+        }
     }
 
     public function test_app_node_roundtrip_preserves_account_billing_and_device_attribution()

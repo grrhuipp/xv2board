@@ -33,6 +33,7 @@ final class DeviceSourceRiskService
             $now = now()->timestamp;
             $inserted = 0;
             $changed = [];
+            $enrolledAccounts = array_map('intval', (array)config('device_trust.test_user_ids', []));
             foreach ($records as $row) {
                 $credential = $credentials->get((int)$row['credential_id']);
                 abort_unless($credential, 422, 'credential_outside_grant');
@@ -46,7 +47,7 @@ final class DeviceSourceRiskService
                 }
                 abort_if($row['ended_at'] > $now || $row['started_at'] < $now - self::LATE_SECONDS,
                     422, 'source_outside_window');
-                $nodes->resolveUsageCredential($nodeId, $row['credential_id'], $row['generation'],
+                $owner = $nodes->resolveUsageCredential($nodeId, $row['credential_id'], $row['generation'],
                     $row['started_at'], $row['ended_at']);
                 $new = DB::table(self::EVENTS)->insertOrIgnore($row + [
                     'node_id' => $nodeId, 'payload_sha256' => $digest, 'received_at' => $now,
@@ -57,7 +58,8 @@ final class DeviceSourceRiskService
                     continue;
                 }
                 ++$inserted;
-                if ($credential->revoked_at === null && (int)$credential->generation === $row['generation']
+                if (in_array($owner['account_id'], $enrolledAccounts, true)
+                    && $credential->revoked_at === null && (int)$credential->generation === $row['generation']
                     && $row['region'] !== null && $row['ended_at'] > $now - self::RECENT_SECONDS) {
                     $changed[$credential->id] = $credential;
                 }
