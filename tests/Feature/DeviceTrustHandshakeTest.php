@@ -228,7 +228,13 @@ class DeviceTrustHandshakeTest extends TestCase
         $this->assertSame(0, (int)DB::table('v2_user')->sum('d'));
     }
 
-    public function test_full_seat_hardware_recovery_keeps_the_source_hold_and_history_across_accounts()
+    public static function recoveryProviders(): array
+    {
+        return ['independent attestor' => ['fixture'], 'Android identifier' => ['android_ssaid_v1']];
+    }
+
+    /** @dataProvider recoveryProviders */
+    public function test_full_seat_hardware_recovery_keeps_the_source_hold_and_history_across_accounts(string $provider)
     {
         $this->migratePilot();
         require_once database_path('migrations/2026_12_07_000003_create_device_trust_policies.php');
@@ -244,15 +250,18 @@ class DeviceTrustHandshakeTest extends TestCase
         config(['device_trust.enabled' => true, 'device_trust_sources.enabled' => true,
             'device_trust_sources.min_overlap_seconds' => 2, 'device_trust_sources.hold_seconds' => 60,
             'device_trust_hardware.enabled' => true, 'device_trust_hardware.site_id' => 'joint-test',
-            'device_trust_hardware.id_key' => base64_encode(random_bytes(32)),
+            'device_trust_hardware.id_key' => base64_encode(random_bytes(32)), 'device_trust_hardware.android_ssaid_recovery' => true,
             'device_trust_hardware.providers' => ['fixture' => $pub($authority)]]);
         $policy = app(\App\Services\DeviceTrust\DeviceTrustPolicyService::class);
         $settings = $policy->adminSettings()['settings'];
         $settings['enabled'] = true;
         $settings['tiers']['L2'] = ['enabled' => true, 'days' => 1, 'services' => 1, 'bytes' => 1, 'active_seconds' => 0];
         $settings['entries'][] = ['node_id' => 7, 'tier' => 'L2', 'host' => '127.0.0.1', 'port' => 25002, 'sni' => null];
-        $policy->save($settings, 0);
+        $settings['tiers']['L3'] = $settings['tiers']['L2'];
+        $settings['entries'][] = ['node_id' => 7, 'tier' => 'L3', 'host' => '127.0.0.1', 'port' => 25003, 'sni' => null];
+        $saved = $policy->save($settings, 0);
         $old = sodium_crypto_sign_keypair();
+        $reinstalled = sodium_crypto_sign_keypair();
         $fresh = sodium_crypto_sign_keypair();
         $owner = hash('sha256', sodium_crypto_sign_publickey($old));
         DB::table('v2_user')->update(['device_limit' => 1]);
@@ -261,13 +270,16 @@ class DeviceTrustHandshakeTest extends TestCase
         }
         $auth = ['Authorization' => 'acct-41'];
         $base = $this->appPath . '/device-trust/';
-        $bind = function ($pair, $state) use ($pub, $sign, $authority, $base, $auth) {
-            $key = ['provider' => 'fixture', 'public_key' => $pub($pair)];
+        $bind = function ($pair, $state, $label = 'original device') use ($pub, $sign, $provider, $authority, $base, $auth) {
+            $key = ['provider' => $provider, 'public_key' => $pub($pair)];
             $challenge = $this->postJson($base . 'hardware/challenge', $key, $auth)->assertOk()->json('data');
-            $subject = hash('sha256', 'stable synthetic hardware subject');
+            $subject = hash('sha256', $label);
             $signed = $challenge['message'] . "\n" . $subject;
-            return $this->postJson($base . 'hardware/bind', $key + ['challenge_id' => $challenge['challenge_id'],
-                'subject' => $subject, 'signature' => $sign($pair, $signed), 'attestor_signature' => $sign($authority, $signed)], $auth)
+            $proof = ['challenge_id' => $challenge['challenge_id'], 'subject' => $subject, 'signature' => $sign($pair, $signed)];
+            if ($provider === 'fixture') {
+                $proof['attestor_signature'] = $sign($authority, $signed);
+            }
+            return $this->postJson($base . 'hardware/bind', $key + $proof, $auth)
                 ->assertOk()->assertJsonPath('data.state', $state)->json('data.device_id');
         };
         $device = $bind($old, 'registered');
@@ -290,7 +302,20 @@ class DeviceTrustHandshakeTest extends TestCase
                 'bytes_up' => 0, 'bytes_down' => 32, 'active' => []]]];
         $this->postJson(self::NODE . 'usage', ['schema_version' => 1, 'batch_id' => 'ab000000-0000-4000-8000-000000000002',
             'records' => [$usage]], $this->nodeHeaders)->assertOk()->assertJsonPath('records_inserted', 1);
-        $this->requestConfig(42, $old, true)->assertOk()->assertJsonPath('data.tier', 'L2');
+        $original = $this->requestConfig(42, $old, true)->assertOk()->assertJsonPath('data.tier', 'L3')->json('data');
+        $this->assertSame($device, $bind($reinstalled, 'recovered'));
+        $this->postJson($base . 'challenge', ['public_key' => $pub($old)], $auth)->assertForbidden();
+        $pending = $this->requestConfig(42, $reinstalled, true)->assertStatus(202)->json('data');
+        $this->assertArrayNotHasKey('proxies', $pending);
+        $ack();
+        $this->requestConfig(41, $reinstalled, true)->assertOk()->assertJsonPath('data.tier', 'L3');
+        $new = $this->requestConfig(42, $reinstalled, true)->assertOk()->assertJsonPath('data.tier', 'L3')
+            ->assertJsonPath('data.proxies.0.port', 25003)->assertJsonPath('data.generation', 2)->json('data');
+        $this->assertNotSame($original['proxies'][0]['uuid'], $new['proxies'][0]['uuid']);
+        $settings['tiers']['L3']['days'] = 30;
+        $policy->save($settings, $saved['revision']);
+        $this->requestConfig(42, $reinstalled, true)->assertOk()->assertJsonPath('data.tier', 'L2')
+            ->assertJsonPath('data.proxies.0.port', 25002);
         $overlap = function (int $gen, int $start) use ($credential) {
             $rows = [];
             foreach (['CN-BJ', 'CN-GD'] as $region) {
@@ -301,20 +326,21 @@ class DeviceTrustHandshakeTest extends TestCase
             $this->postJson(self::NODE . 'source-activity', ['schema_version' => 1, 'records' => $rows], $this->nodeHeaders)
                 ->assertOk()->assertJsonPath('records_inserted', 2);
         };
-        $overlap(1, 0);
-        $ack();
-        $this->requestConfig(41, $old, true)->assertOk()->assertJsonPath('data.tier', 'L2')->assertJsonPath('data.generation', 2);
-        $setClock(7);
+        $setClock(6);
         $overlap(2, 4);
         $ack();
-        $this->requestConfig(42, $old, true)->assertOk()->assertJsonPath('data.tier', 'L0');
+        $this->requestConfig(41, $reinstalled, true)->assertOk()->assertJsonPath('data.tier', 'L2')->assertJsonPath('data.generation', 3);
+        $setClock(10);
+        $overlap(3, 8);
+        $ack();
+        $this->requestConfig(42, $reinstalled, true)->assertOk()->assertJsonPath('data.tier', 'L0');
         $this->assertSame($device, $bind($fresh, 'recovered'));
-        $this->postJson($base . 'challenge', ['public_key' => $pub($old)], $auth)->assertForbidden();
+        $this->postJson($base . 'challenge', ['public_key' => $pub($reinstalled)], $auth)->assertForbidden();
         $ack();
         foreach ([41, 42] as $id) {
             $this->requestConfig($id, $fresh, true)->assertOk()->assertJsonPath('data.tier', 'L0');
         }
-        $setClock(68);
+        $setClock(71);
         foreach ([41, 42] as $id) {
             $this->requestConfig($id, $fresh, true)->assertOk()->assertJsonPath('data.tier', 'L2');
         }
@@ -322,6 +348,22 @@ class DeviceTrustHandshakeTest extends TestCase
         $this->assertSame(1, DB::table('v2_dt_usage_records')->where('install_id', $owner)->count());
         $this->assertSame(2, DB::table('v2_dt_credentials')->where('install_id', $owner)->count());
         $this->assertSame(0, (int)DB::table('v2_user')->sum('d'));
+
+        // Even with an admitted second seat, another device cannot borrow the first device's node evidence.
+        $otherPhone = sodium_crypto_sign_keypair();
+        DB::table('v2_user')->where('id', 41)->update(['device_limit' => 2]);
+        DB::table('v2_user_devices')->insert(['user_id' => 41, 'device_id' => hash('sha256', sodium_crypto_sign_publickey($otherPhone)), 'status' => 1]);
+        $this->assertNotSame($device, $bind($otherPhone, 'registered', 'other device'));
+        $this->requestConfig(41, $otherPhone, true)->assertStatus(202);
+        $ack();
+        $this->requestConfig(41, $otherPhone, true)->assertOk()->assertJsonPath('data.tier', 'L0')->assertJsonPath('data.proxies.0.port', 10809);
+        $this->requestConfig(41, $fresh, true)->assertOk()->assertJsonPath('data.tier', 'L2');
+        $setClock(91 * 86400);
+        $afterInactivity = sodium_crypto_sign_keypair();
+        $this->assertSame($device, $bind($afterInactivity, 'recovered'));
+        $ack();
+        $this->requestConfig(41, $afterInactivity, true)->assertOk()->assertJsonPath('data.tier', 'L0')
+            ->assertJsonPath('data.proxies.0.port', 10809);
     }
 
     public function test_app_node_roundtrip_preserves_account_billing_and_device_attribution()

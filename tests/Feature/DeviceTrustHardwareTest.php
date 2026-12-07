@@ -86,16 +86,89 @@ final class DeviceTrustHardwareTest extends TestCase
         DB::table('v2_user_devices')->insert(['user_id'=>$user, 'device_id'=>$this->fingerprint($pair), 'status'=>1]);
     }
 
-    private function proof(string $pair, int $user = 1, ?string $subject = null): array
+    private function proof(string $pair, int $user = 1, ?string $subject = null, string $provider = 'fixture', bool $withAttestor = true): array
     {
-        $base = ['public_key' => $this->pub($pair),'provider'=>'fixture'];
+        $base = ['public_key' => $this->pub($pair),'provider'=>$provider];
         $challenge = $this->send('hardware/challenge', $base, $user)->assertOk()->json('data');
-        self::assertSame(implode("\n", ['XV2B-DVE-BIND-V1','fixture.example','fixture',(string)$user,$this->fingerprint($pair),
+        self::assertSame(implode("\n", ['XV2B-DVE-BIND-V1','fixture.example',$provider,(string)$user,$this->fingerprint($pair),
             $challenge['challenge_id'],(string)$challenge['expires_at']]), $challenge['message']);
         $subject = $subject ?? $this->subject;
         $signed = $challenge['message'] . "\n" . $subject;
-        return $base + ['subject'=>$subject,'challenge_id'=>$challenge['challenge_id'],
-            'attestor_signature'=>$this->sign($this->issuer, $signed),'signature'=>$this->sign($pair, $signed)];
+        $proof = $base + ['subject' => $subject, 'challenge_id' => $challenge['challenge_id'], 'signature' => $this->sign($pair, $signed)];
+        if ($withAttestor) {
+            $proof['attestor_signature'] = $this->sign($this->issuer, $signed);
+        }
+        return $proof;
+    }
+
+    private function androidProof(string $pair, int $user = 1, ?string $subject = null): array
+    {
+        return $this->proof($pair, $user, $subject, 'android_ssaid_v1', false);
+    }
+
+    public function test_android_claim_verifies_the_install_signature_and_stays_separate_from_attested_identities(): void
+    {
+        $pair = sodium_crypto_sign_keypair();
+        $provider = 'android_ssaid_v1';
+        $key = ['public_key' => $this->pub($pair), 'provider' => $provider];
+        $this->seat(1, $pair);
+        self::assertFalse(config('device_trust_hardware.android_ssaid_recovery'));
+        $this->send('hardware/challenge', $key)->assertStatus(422);
+        config(['device_trust_hardware.android_ssaid_recovery' => true]);
+        $proof = $this->androidProof($pair);
+        $this->send('hardware/bind', array_replace($proof, ['subject' => hash('sha256', 'changed after signing')]))->assertForbidden();
+        $this->send('hardware/bind', $this->androidProof($pair, 1, 'DVE_' . $this->subject))->assertStatus(422);
+        $this->send('hardware/bind', $proof, 2)->assertStatus(409);
+        $this->send('hardware/bind', $proof + ['attestor_signature' => $proof['signature']])->assertStatus(422);
+        config(['device_trust_hardware.android_ssaid_recovery' => false]);
+        $this->send('hardware/bind', $proof)->assertStatus(422);
+        self::assertSame(0, DB::table('v2_dt_hw_devices')->count());
+        config(['device_trust_hardware.android_ssaid_recovery' => true]);
+        $weak = $this->send('hardware/bind', $proof)->assertOk()->assertJsonPath('data.state', 'registered')->json('data.device_id');
+        $this->send('hardware/bind', $proof)->assertStatus(409);
+        $secret = base64_decode(config('device_trust_hardware.id_key'), true);
+        self::assertSame('DVE_' . hash_hmac('sha256', "XV2B-DVE-ANDROID-SSAID-V1\nfixture.example\n$provider\n" . $this->subject, $secret), $weak);
+
+        $strongInstall = sodium_crypto_sign_keypair();
+        $this->seat(2, $strongInstall);
+        config(['device_trust_hardware.providers' => [$provider => $this->pub($this->issuer)]]);
+        $strongProof = $this->proof($strongInstall, 2, null, $provider);
+        $singleSignature = $strongProof;
+        unset($singleSignature['attestor_signature']);
+        $this->send('hardware/bind', $singleSignature, 2)->assertStatus(422);
+        $strong = $this->send('hardware/bind', $strongProof, 2)->assertOk()->assertJsonPath('data.state', 'registered')->json('data.device_id');
+        self::assertNotSame($strong, $weak);
+        config(['device_trust_hardware.providers' => []]);
+        $this->send('hardware/bind', $this->androidProof($strongInstall, 2), 2)->assertStatus(409);
+        self::assertSame(2, DB::table('v2_dt_hw_devices')->count());
+    }
+
+    public function test_same_android_subject_on_a_new_account_after_reinstall_requires_that_accounts_own_seat(): void
+    {
+        config(['device_trust_hardware.android_ssaid_recovery' => true]);
+        $old = sodium_crypto_sign_keypair();
+        $new = sodium_crypto_sign_keypair();
+        $this->seat(1, $old);
+        $device = $this->send('hardware/bind', $this->androidProof($old))->assertOk()->json('data.device_id');
+        $this->requestConfig($old)->assertStatus(202);
+        $this->ack();
+        $this->send('hardware/bind', $this->androidProof($new, 2), 2)->assertStatus(409)->assertJsonPath('code', 'hardware_new_seat_required');
+        self::assertSame(1, DB::table('v2_user_devices')->count());
+        $this->requestConfig($old)->assertOk()->assertJsonPath('data.generation', 1);
+
+        $this->seat(2, $new);
+        $this->send('hardware/bind', $this->androidProof($new, 2), 2)->assertOk()->assertJsonPath('data.device_id', $device)->assertJsonPath('data.state', 'recovered');
+        $this->requestConfig($new, 2)->assertStatus(202);
+        $this->ack();
+        $this->requestConfig($new)->assertOk()->assertJsonPath('data.generation', 2);
+        $this->requestConfig($new, 2)->assertOk()->assertJsonPath('data.generation', 1);
+        self::assertCount(1, DB::table('v2_dt_credentials')->distinct()->pluck('install_id'));
+        self::assertTrue(UserDevice::unbindDevice(1, $this->fingerprint($old)));
+        $later = sodium_crypto_sign_keypair();
+        $this->send('hardware/bind', $this->androidProof($later))->assertForbidden();
+        $this->send('hardware/bind', $this->androidProof($later, 2), 2)->assertOk()->assertJsonPath('data.device_id', $device);
+        $this->send('challenge', ['public_key' => $this->pub($later)])->assertForbidden();
+        self::assertSame(1, DB::table('v2_user_devices')->where('status', 1)->count());
     }
 
     private function configProof(string $pair, int $user = 1): array
