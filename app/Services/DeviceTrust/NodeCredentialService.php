@@ -236,7 +236,7 @@ class NodeCredentialService
         $eligible = DB::table(self::CREDENTIALS . ' as c')
             ->join('v2_user as u', 'u.id', '=', 'c.user_id')
             ->join('v2_user_devices as b', function ($join) {
-                $join->on('b.user_id', '=', 'c.user_id')->on('b.device_id', '=', 'c.binding_device_id');
+                $join->on('b.user_id', '=', 'c.user_id')->on('b.device_id', '=', DeviceIdentitySql::column('c.binding_device_id'));
             })
             ->where('b.status', 1)->whereNull('c.revoked_at')
             ->whereIn('u.id', (array)config('device_trust.test_user_ids', []))
@@ -247,14 +247,15 @@ class NodeCredentialService
             ->select(['c.id', 'c.generation', 'c.user_id', 'c.install_id', 'c.binding_device_id',
                 'c.protocol_secret', 'u.expired_at', 'u.speed_limit', 'u.device_limit']);
         return $eligible->where(function ($q) {
-            $q->whereColumn('c.binding_device_id', 'c.install_id');
+            $q->whereColumn('c.binding_device_id', '=', DeviceIdentitySql::column('c.install_id'));
             if (config('device_trust.legacy_migration', false)) {
                 $q->orWhereExists(function ($a) {
                     $a->selectRaw('1')->from('v2_dt_legacy_anchors as a')
                         ->join('v2_sr_device_profiles as sr', 'sr.id', '=', 'a.profile_row')
-                        ->whereColumn('a.user_id', 'c.user_id')->whereColumn('a.device_id', 'c.binding_device_id')
+                        ->whereColumn('a.user_id', 'c.user_id')->whereColumn('a.device_id', '=', DeviceIdentitySql::column('c.binding_device_id'))
                         ->whereColumn('a.binding_row', 'b.id')->whereColumn('sr.user_id', 'a.user_id')
-                        ->whereColumn('sr.device_id', 'a.device_id')->whereColumn('sr.public_key', 'a.public_key')
+                        ->whereColumn('sr.device_id', '=', DeviceIdentitySql::column('a.device_id'))
+                        ->whereColumn('sr.public_key', '=', DeviceIdentitySql::column('a.public_key'))
                         ->where('sr.status', 1)->whereNull('a.revoked_at');
                 });
             }

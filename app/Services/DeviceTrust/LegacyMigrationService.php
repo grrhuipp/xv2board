@@ -34,7 +34,7 @@ final class LegacyMigrationService
                 return $anchors->count();
             }
             $rows = DB::table('v2_user_devices as b')->join('v2_sr_device_profiles as sr', function ($j) {
-                $j->on('sr.user_id', '=', 'b.user_id')->on('sr.device_id', '=', 'b.device_id');
+                $j->on('sr.user_id', '=', 'b.user_id')->on('sr.device_id', '=', DeviceIdentitySql::column('b.device_id'));
             })->where('b.user_id', $userId)->where('b.status', 1)->where('sr.status', 1)
                 ->orderBy('b.id')->lockForUpdate()
                 ->get(['b.device_id','b.id as binding_row','sr.id as profile_row','sr.device_id as sr_device','sr.public_key']);

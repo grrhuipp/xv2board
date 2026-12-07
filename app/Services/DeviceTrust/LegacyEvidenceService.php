@@ -28,6 +28,7 @@ final class LegacyEvidenceService
         $tz = config('app.timezone');
         $firstDay = CarbonImmutable::createFromTimestamp($frozenAt, $tz)->startOfDay()->subDays(89);
         $sessions = DB::table('v2_sr_client_sessions')->where('user_id', $userId)->where('device_id', $deviceId)
+            ->whereRaw('device_id = ' . DeviceIdentitySql::parameter(), [$deviceId])
             ->where('started_at', '>=', $firstDay->timestamp)->whereColumn('ended_at', '>', 'started_at')
             ->where('ended_at', '<=', $frozenAt)->where('telemetry_suspicious', 0)
             ->where('effective_bytes_up', '>', 0)->where('effective_bytes_down', '>', 0)
@@ -61,16 +62,16 @@ final class LegacyEvidenceService
         }
         // Retain only the original, still active seat and frozen key proved during migration.
         $rows = DB::table('v2_dt_credentials as c')->join('v2_dt_legacy_anchors as a', function ($j) {
-            $j->on('a.user_id', '=', 'c.user_id')->on('a.device_id', '=', 'c.binding_device_id');
+            $j->on('a.user_id', '=', 'c.user_id')->on('a.device_id', '=', DeviceIdentitySql::column('c.binding_device_id'));
         })->join('v2_user_devices as b','b.id','=','a.binding_row')
             ->join('v2_sr_device_profiles as sr','sr.id','=','a.profile_row')
             ->join(self::TABLE . ' as d', function ($j) {
-                $j->on('d.user_id', '=', 'a.user_id')->on('d.device_id', '=', 'a.device_id');
+                $j->on('d.user_id', '=', 'a.user_id')->on('d.device_id', '=', DeviceIdentitySql::column('a.device_id'));
             })->where('c.install_id', $installId)->whereNull('c.revoked_at')->whereNull('a.revoked_at')
             ->whereIn('c.user_id', (array)config('device_trust.test_user_ids', []))
-            ->whereColumn('b.user_id','a.user_id')->whereColumn('b.device_id','a.device_id')->where('b.status', 1)
-            ->whereColumn('sr.user_id','a.user_id')->whereColumn('sr.device_id','a.device_id')
-            ->whereColumn('sr.public_key','a.public_key')->where('sr.status', 1)
+            ->whereColumn('b.user_id','a.user_id')->whereColumn('b.device_id', '=', DeviceIdentitySql::column('a.device_id'))->where('b.status', 1)
+            ->whereColumn('sr.user_id','a.user_id')->whereColumn('sr.device_id', '=', DeviceIdentitySql::column('a.device_id'))
+            ->whereColumn('sr.public_key', '=', DeviceIdentitySql::column('a.public_key'))->where('sr.status', 1)
             ->whereBetween('d.day_start', [$from, $to])->groupBy('d.day_start')->orderByDesc('d.day_start')
             ->selectRaw('d.day_start, MAX(d.frozen_tier) as tier')->get();
         foreach ($rows as $row) {

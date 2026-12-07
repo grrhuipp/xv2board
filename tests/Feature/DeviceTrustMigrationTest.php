@@ -239,4 +239,28 @@ final class DeviceTrustMigrationTest extends TestCase
         self::assertSame(0, app(LegacyMigrationService::class)->freeze(101));
         $this->send('challenge', $this->challenge($this->pub))->assertStatus(403);
     }
+
+    public function testCaseInsensitiveLegacyColumnsStillRequireTheExactFrozenKeyAndDevice(): void
+    {
+        DB::statement('DROP TABLE v2_sr_device_profiles');
+        DB::statement('CREATE TABLE v2_sr_device_profiles (
+            id INTEGER PRIMARY KEY, user_id INTEGER, device_id TEXT COLLATE NOCASE,
+            status INTEGER, public_key TEXT COLLATE NOCASE)');
+        $key = $this->pub($this->old);
+        DB::table('v2_sr_device_profiles')->insert([
+            'user_id'=>101, 'device_id'=>self::SLOT, 'status'=>1, 'public_key'=>$key]);
+        DB::statement('CREATE TABLE v2_server_v2node (id INTEGER PRIMARY KEY, group_id TEXT, protocol TEXT)');
+        DB::table('v2_server_v2node')->insert(['id'=>5, 'group_id'=>'[2]', 'protocol'=>'vless']);
+        self::assertSame(1, app(LegacyMigrationService::class)->freeze(101));
+        $this->send('config', $this->proof($this->new,$this->old))->assertStatus(202);
+        $nodes = app(\App\Services\DeviceTrust\NodeCredentialService::class);
+        self::assertCount(1, $nodes->sync(5)['credentials']);
+        $upper = strtoupper($key);
+        $different = $upper === $key ? strtolower($key) : $upper;
+        self::assertNotSame($key, $different);
+        DB::table('v2_sr_device_profiles')->update(['public_key'=>$different]);
+        self::assertSame([], $nodes->sync(5)['credentials']);
+        DB::table('v2_sr_device_profiles')->update(['public_key'=>$key, 'device_id'=>strtolower(self::SLOT)]);
+        self::assertSame([], $nodes->sync(5)['credentials']);
+    }
 }

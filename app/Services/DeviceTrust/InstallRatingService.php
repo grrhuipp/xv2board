@@ -94,7 +94,7 @@ final class InstallRatingService
         }
         $profiles = DB::table('v2_dt_credentials as c')
             ->join('v2_sr_device_profiles as sr', function ($join) {
-                $join->on('sr.user_id', '=', 'c.user_id')->on('sr.device_id', '=', 'c.binding_device_id');
+                $join->on('sr.user_id', '=', 'c.user_id')->on('sr.device_id', '=', DeviceIdentitySql::column('c.binding_device_id'));
             })->where('c.install_id', $installId);
         if (Schema::hasColumn('v2_sr_device_profiles', 'manual_ban_until')) {
             // Automatic probe penalties and expired operator restrictions do not carry over.
@@ -105,12 +105,12 @@ final class InstallRatingService
         }
         $withAnchors = Schema::hasTable('v2_dt_legacy_anchors');
         return $profiles->where(function ($query) use ($withAnchors) {
-            $query->whereColumn('c.binding_device_id', 'c.install_id');
+            $query->whereColumn('c.binding_device_id', '=', DeviceIdentitySql::column('c.install_id'));
             if ($withAnchors) {
                 $query->orWhereExists(function ($anchor) {
                     $anchor->selectRaw('1')->from('v2_dt_legacy_anchors as a')
-                        ->whereColumn('a.user_id', 'sr.user_id')->whereColumn('a.device_id', 'sr.device_id')
-                        ->whereColumn('a.profile_row', 'sr.id')->whereColumn('a.public_key', 'sr.public_key');
+                        ->whereColumn('a.user_id', 'sr.user_id')->whereColumn('a.device_id', '=', DeviceIdentitySql::column('sr.device_id'))
+                        ->whereColumn('a.profile_row', 'sr.id')->whereColumn('a.public_key', '=', DeviceIdentitySql::column('sr.public_key'));
                 });
             }
         })->exists();
