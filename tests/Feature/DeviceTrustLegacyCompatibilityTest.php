@@ -4,6 +4,7 @@ namespace Tests\Feature;
 
 use App\Models\SmartRoute\SrDeviceProfile;
 use App\Services\AppClient\AppClientSettings;
+use App\Services\DeviceTrust\DeviceTrustPolicyService;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
@@ -101,6 +102,63 @@ final class DeviceTrustLegacyCompatibilityTest extends TestCase
         self::assertNotSame(decrypt($credentials[0]->protocol_secret, false), decrypt($credentials[1]->protocol_secret, false));
     }
 
+    public function testRotatedPilotAddressIsPrivateAcrossLegacyConfigurationManifestAndProvider(): void
+    {
+        require_once database_path('migrations/2026_12_07_000003_create_device_trust_policies.php');
+        (new \CreateDeviceTrustPolicies())->up();
+        $policies = app(DeviceTrustPolicyService::class);
+        $snapshot = $policies->adminSettings();
+        $settings = $snapshot['settings'];
+        $private = 'rotated-l3.example.test';
+        $settings['enabled'] = $settings['tiers']['L3']['enabled'] = true;
+        $settings['entries'][] = ['node_id' => 5, 'tier' => 'L3', 'host' => $private, 'port' => 9443, 'sni' => $private];
+        $policies->save($settings, $snapshot['revision']);
+        self::assertSame($private, $policies->entry(5, 'L3')['host']);
+        [$login, $registration, $cipher, , $ordinary] = $this->runLegacyClient(true, false);
+        self::assertStringNotContainsString($private, json_encode([$login, $registration, $ordinary]));
+        self::assertStringNotContainsString($private, openssl_decrypt($cipher, 'aes-128-cbc', self::AES_KEY, 0, self::AES_IV));
+
+        DB::unprepared('CREATE TABLE v2_sr_provider_grants
+            (id INTEGER PRIMARY KEY, grant_id TEXT, user_id INTEGER, device_id TEXT, exposure_tier TEXT,
+             provider_package_id INTEGER, max_fetch_count INTEGER, fetched_count INTEGER, last_fetched_at INTEGER,
+             expires_at INTEGER, status TEXT, created_at INTEGER, updated_at INTEGER);
+            CREATE TABLE v2_sr_provider_packages (id INTEGER PRIMARY KEY, exposure_tier TEXT, enabled INTEGER,
+             payload TEXT, updated_at INTEGER);
+            ALTER TABLE v2_sr_device_profiles ADD COLUMN exposure_tier_override TEXT;');
+        $keys = sodium_crypto_sign_keypair();
+        DB::table('v2_sr_device_profiles')->where('device_id', self::DEVICE)->update([
+            'public_key' => base64_encode(sodium_crypto_sign_publickey($keys)), 'platform' => 'windows',
+            'exposure_tier_override' => 'domestic_limited',
+        ]);
+        $rule = 'DOMAIN,legacy-rule.example.test,DIRECT';
+        DB::table('v2_sr_provider_packages')->insert(['exposure_tier' => 'domestic_limited', 'enabled' => 1,
+            'payload' => Yaml::dump(['rules' => [$rule]]), 'updated_at' => time()]);
+        Cache::store('array')->flush();
+        config(['smartroute.provider.require_device_signature' => 1]);
+        $post = function (string $suffix, array $body) use ($keys) {
+            $path = 'api/v1/' . AppClientSettings::path() . '/smart-route/' . $suffix;
+            $hash = hash('sha256', json_encode($body));
+            $timestamp = (string)time();
+            $nonce = bin2hex(random_bytes(16));
+            $signed = implode("\n", ['POST', $path, $hash, $timestamp, $nonce, self::DEVICE]);
+            return $this->postJson('/' . $path, $body, [
+                'Authorization' => self::TOKEN, 'User-Agent' => 'V2Board/1.3.5', 'X-Device-Id' => self::DEVICE,
+                'X-Timestamp' => $timestamp, 'X-Nonce' => $nonce, 'X-Body-Sha256' => $hash,
+                'X-Device-Signature' => base64_encode(sodium_crypto_sign_detached($signed, sodium_crypto_sign_secretkey($keys))),
+            ])->assertOk()->assertJsonPath('code', 0);
+        };
+        $manifest = $post('manifest/resolve', ['network_type' => 'wifi', 'app_version' => '1.3.5'])
+            ->assertJsonPath('data.visible_nodes.0.ingress_host', 'old-app-tier.example.test');
+        self::assertStringNotContainsString($private, $manifest->getContent());
+        config(['smartroute.provider.payload_encoding' => 'gzip+base64']);
+        $provider = $post('provider/fetch', ['grant_id' => $manifest->json('data.provider_grant.grant_id')])
+            ->assertJsonPath('data.encoding', 'gzip+base64');
+        $decoded = gzdecode(base64_decode($provider->json('data.payload'), true));
+        self::assertSame([$rule], Yaml::parse($decoded)['rules']);
+        self::assertStringNotContainsString($private, $decoded);
+        self::assertStringNotContainsString($private, $provider->getContent());
+    }
+
     private function runLegacyClient(bool $pilot, bool $tryChallenge): array
     {
         config(['device_trust.enabled' => $pilot]);
@@ -190,7 +248,7 @@ final class DeviceTrustLegacyCompatibilityTest extends TestCase
             CREATE TABLE v2_subscription_analysis_settings (id INTEGER, marked_host_rule TEXT);
         ');
         foreach (['shadowsocks', 'vmess', 'trojan', 'tuic', 'hysteria', 'vless', 'anytls'] as $protocol) {
-            DB::statement("CREATE TABLE v2_server_{$protocol} (id INTEGER PRIMARY KEY, sort INTEGER)");
+            DB::statement("CREATE TABLE v2_server_{$protocol} (id INTEGER PRIMARY KEY, sort INTEGER, show INTEGER DEFAULT 1)");
         }
         DB::table('v2_user')->insert([
             'id' => 7, 'email' => 'subscriber@example.test', 'password' => password_hash('fixture-password', PASSWORD_BCRYPT),

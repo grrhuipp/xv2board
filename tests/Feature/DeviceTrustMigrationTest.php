@@ -113,6 +113,58 @@ final class DeviceTrustMigrationTest extends TestCase
         $this->send('challenge', ['public_key'=>$this->pub])->assertOk();
     }
 
+    public function testHistoricalDaysNeedTheOriginalFrozenSeatAndExpireNaturally(): void
+    {
+        require_once database_path('migrations/2026_12_07_000004_create_device_trust_legacy_days.php');
+        (new \CreateDeviceTrustLegacyDays())->up();
+        Schema::table('v2_sr_device_profiles', function (Blueprint $t) {
+            $t->string('exposure_tier')->default('domestic_limited');
+        });
+        Schema::create('v2_sr_client_sessions', function (Blueprint $t) {
+            $t->increments('id');
+            foreach (['user_id','started_at','ended_at','effective_bytes_up','effective_bytes_down',
+                'effective_connected_seconds','telemetry_suspicious'] as $field) $t->unsignedInteger($field);
+            $t->string('device_id');
+            $t->string('session_type');
+        });
+        $now = \Illuminate\Support\Carbon::now(config('app.timezone'));
+        $day1 = $now->copy()->subDays(3)->startOfDay();
+        $day2 = $day1->copy()->addDay();
+        $base = ['user_id'=>101, 'device_id'=>self::SLOT, 'session_type'=>'stable_use_session',
+            'effective_bytes_up'=>55,'effective_bytes_down'=>95,'effective_connected_seconds'=>7,'telemetry_suspicious'=>0];
+        $session = function ($day, array $extra = []) use ($base) {
+            DB::table('v2_sr_client_sessions')->insert($extra + $base + [
+                'started_at'=>$day->timestamp + 50, 'ended_at'=>$day->timestamp + 57]);
+        };
+        $session($day1);
+        $session($day1);
+        $session($day2);
+        $session($now->copy()->subDays(2), ['user_id'=>102]);
+        $session($day1->copy()->subDay(), ['session_type'=>'probe_only']);
+        $session($day1->copy()->subDays(2), ['ended_at'=>$day1->timestamp+10]);
+        $session($day1->copy()->subDays(3), ['effective_bytes_up'=>0]);
+        $session($day1->copy()->subDays(4), ['telemetry_suspicious'=>1]);
+        $session($day1->copy()->subDays(105));
+        $this->artisan('device-trust:freeze-legacy', ['account'=>101])->assertExitCode(0);
+        self::assertSame(2, DB::table('v2_dt_legacy_days')->count());
+        $session($day1->copy()->subDay());
+        app(LegacyMigrationService::class)->freeze(101);
+        self::assertSame(2, DB::table('v2_dt_legacy_days')->count());
+        $install = hash('sha256',base64_decode($this->pub));
+        $read = fn($from) => app(\App\Services\DeviceTrust\LegacyEvidenceService::class)
+            ->creditedDays($install, $from, $now->timestamp);
+        config(['device_trust.legacy_history_days'=>10, 'device_trust.legacy_history_ceiling'=>3]);
+        self::assertEmpty($read(0)['L1']);
+        $this->send('config', $this->proof($this->new, $this->old))->assertStatus(202);
+        $dates = [$day2->toDateString()=>true,$day1->toDateString()=>true];
+        self::assertSame(['L1'=>$dates,'L2'=>$dates,'L3'=>[]], $read(0));
+        self::assertEmpty($read($day2->copy()->addDay()->timestamp)['L2']);
+        config(['device_trust.legacy_history_days'=>1,'device_trust.legacy_history_ceiling'=>1]);
+        self::assertSame(['L1'=>[$day2->toDateString()=>true],'L2'=>[],'L3'=>[]], $read(0));
+        \App\Models\UserDevice::unbindDevice(101, self::SLOT);
+        self::assertEmpty($read(0)['L1']);
+    }
+
     public function testOnlyFrozenCanonicalDeviceAndPreviousKeyCanAuthorizeTransfer(): void
     {
         $this->send('challenge', $this->challenge($this->pub))->assertStatus(403);

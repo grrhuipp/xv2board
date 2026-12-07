@@ -39,6 +39,7 @@ final class LegacyMigrationService
                 ->orderBy('b.id')->lockForUpdate()
                 ->get(['b.device_id','b.id as binding_row','sr.id as profile_row','sr.device_id as sr_device','sr.public_key']);
             $keyCounts = $rows->countBy('public_key');
+            $frozenAt = Carbon::now()->timestamp;
             foreach ($rows->groupBy('device_id') as $deviceId => $matches) {
                 $row = $matches->first();
                 $key = is_string($row->public_key) ? base64_decode($row->public_key, true) : false;
@@ -50,8 +51,9 @@ final class LegacyMigrationService
                 $anchors->insert(['user_id' => $userId, 'device_id' => $deviceId,
                     'binding_row' => $row->binding_row, 'profile_row' => $row->profile_row,
                     'public_key' => $row->public_key]);
+                app(LegacyEvidenceService::class)->freezeDays($userId, $deviceId, (int)$row->profile_row, $frozenAt);
             }
-            DB::table(self::SNAPSHOTS)->insert(['user_id' => $userId, 'created_at' => Carbon::now()->timestamp]);
+            DB::table(self::SNAPSHOTS)->insert(['user_id' => $userId, 'created_at' => $frozenAt]);
             return $anchors->count();
         }, 3);
     }

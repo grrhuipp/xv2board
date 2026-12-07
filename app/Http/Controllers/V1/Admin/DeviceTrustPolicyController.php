@@ -7,6 +7,7 @@ namespace App\Http\Controllers\V1\Admin;
 use App\Http\Controllers\Controller;
 use App\Services\DeviceTrust\DeviceTrustPolicyService;
 use App\Services\DeviceTrust\InstallRatingService;
+use App\Services\DeviceTrust\InstallRestrictionService;
 use App\Support\ApiResponse;
 use Illuminate\Http\Request;
 use Symfony\Component\HttpKernel\Exception\HttpException;
@@ -46,5 +47,17 @@ final class DeviceTrustPolicyController extends Controller
     public function rating(string $install, InstallRatingService $ratings)
     {
         return ApiResponse::adminData($ratings->evaluate($install));
+    }
+
+    public function restriction(Request $request, InstallRestrictionService $service)
+    {
+        try {
+            return ApiResponse::adminData($service->record(
+                $request->only(['install_id', 'revision', 'restricted', 'reason', 'until']),
+                (int)$request->input('user.id')
+            ));
+        } catch (HttpException $e) {
+            return ApiResponse::adminError($e->getMessage(), $e->getStatusCode());
+        }
     }
 }

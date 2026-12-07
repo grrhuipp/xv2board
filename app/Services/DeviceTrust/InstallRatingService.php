@@ -12,10 +12,14 @@ use Illuminate\Support\Facades\Schema;
 final class InstallRatingService
 {
     private DeviceTrustPolicyService $policies;
+    private LegacyEvidenceService $legacy;
+    private InstallRestrictionService $restrictions;
 
-    public function __construct(DeviceTrustPolicyService $policies)
+    public function __construct(DeviceTrustPolicyService $policies, LegacyEvidenceService $legacy, InstallRestrictionService $restrictions)
     {
         $this->policies = $policies;
+        $this->legacy = $legacy;
+        $this->restrictions = $restrictions;
     }
 
     /** Read-only rating of one proved installation across all its accounts and nodes. */
@@ -27,20 +31,28 @@ final class InstallRatingService
             $first = $now->startOfDay()->subDays($current['window_days'] - 1);
             $metrics = ['days' => 0, 'services' => 0, 'bytes' => 0, 'active_seconds' => 0];
             $hasEffectiveUsage = false;
+            $days = [];
             if ($current['enabled']) {
-                [$metrics, $hasEffectiveUsage] = $this->measure($installId, $first, $now);
+                [$metrics, $hasEffectiveUsage, $days] = $this->measure($installId, $first, $now);
             }
-            $restricted = $current['enabled'] && $this->manuallyRestricted($installId, $now->timestamp);
+            $lastAction = $this->restrictions->latest($installId);
+            $manualHold = $lastAction && $lastAction['restricted'] && ($lastAction['until'] === null || $lastAction['until'] > $now->timestamp);
+            $restricted = $manualHold || ($current['enabled'] && $this->manuallyRestricted($installId, $now->timestamp));
+            $history = $hasEffectiveUsage ? $this->legacy->creditedDays($installId, $first->timestamp, $now->timestamp) : [];
 
             $tier = 'L0';
             $levels = [];
+            $legacyDays = [];
             foreach (['L1', 'L2', 'L3'] as $name) {
                 $rule = $current['tiers'][$name];
                 $thresholds = array_intersect_key($rule, $metrics);
+                $legacyDays[$name] = count(array_diff_key($history[$name] ?? [], $days));
+                $observed = $metrics;
+                $observed['days'] += $legacyDays[$name];
                 $missing = [];
                 foreach ($thresholds as $key => $threshold) {
-                    if ($metrics[$key] < $threshold) {
-                        $missing[$key] = $threshold - $metrics[$key];
+                    if ($observed[$key] < $threshold) {
+                        $missing[$key] = $threshold - $observed[$key];
                     }
                 }
                 $reasons = [];
@@ -63,10 +75,12 @@ final class InstallRatingService
                     $tier = $name;
                 }
                 $levels[$name] = ['enabled' => $rule['enabled'], 'eligible' => !$reasons,
-                    'thresholds' => $thresholds, 'shortfall' => $missing, 'reasons' => $reasons];
+                    'credited_days' => $observed['days'], 'thresholds' => $thresholds,
+                    'shortfall' => $missing, 'reasons' => $reasons];
             }
             return ['tier' => $tier, 'enabled' => $current['enabled'], 'install_id' => $installId,
-                'metrics' => $metrics, 'levels' => $levels, 'revision' => $current['revision'],
+                'manual_restriction' => $manualHold ? $lastAction : null, 'restriction_revision' => $lastAction['revision'] ?? 0,
+                'metrics' => $metrics, 'legacy_days' => $legacyDays, 'levels' => $levels, 'revision' => $current['revision'],
                 'rule_version' => $current['rule_version'], 'window_days' => $current['window_days'],
                 'window_from' => $first->timestamp, 'evaluated_at' => $now->timestamp];
         });
@@ -106,7 +120,8 @@ final class InstallRatingService
     {
         $versions = [];
         $services = [];
-        $days = $bytes = $fraction = $timeUnits = 0;
+        $days = [];
+        $bytes = $fraction = $timeUnits = 0;
         $dayEnd = 0;
         $events = [];
         $hasEffectiveUsage = false;
@@ -130,9 +145,9 @@ final class InstallRatingService
             if ($start >= $dayEnd) {
                 $timeUnits += $this->dailyTime($events, $versions);
                 $events = [];
-                $dayEnd = CarbonImmutable::createFromTimestamp($start, $now->getTimezone())
-                    ->startOfDay()->addDay()->timestamp;
-                ++$days;
+                $day = CarbonImmutable::createFromTimestamp($start, $now->getTimezone())->startOfDay();
+                $dayEnd = $day->addDay()->timestamp;
+                $days[$day->toDateString()] = true;
             }
             // Each version covers a disjoint time range. Do not extend a reading grace
             // beyond that range, this site's local midnight or the evaluation time.
@@ -162,8 +177,8 @@ final class InstallRatingService
             }
         }
         $timeUnits += $this->dailyTime($events, $versions);
-        return [['days' => $days, 'services' => count($services), 'bytes' => $bytes,
-            'active_seconds' => intdiv($timeUnits, 100)], $hasEffectiveUsage];
+        return [['days' => count($days), 'services' => count($services), 'bytes' => $bytes,
+            'active_seconds' => intdiv($timeUnits, 100)], $hasEffectiveUsage, $days];
     }
 
     /** Weighted union in hundredths of a second. Concurrent services count at the highest active weight. */

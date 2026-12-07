@@ -17,6 +17,7 @@ class DeviceTrustPolicyAdminRoute
             $router->post('device-trust/policy', 'V1\Admin\DeviceTrustPolicyController@save');
             $router->get('device-trust/install/{install}/rating', 'V1\Admin\DeviceTrustPolicyController@rating')
                 ->where('install', '[0-9a-f]{64}');
+            $router->post('device-trust/install/restriction', 'V1\Admin\DeviceTrustPolicyController@restriction');
         });
     }
 }

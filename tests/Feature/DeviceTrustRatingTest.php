@@ -4,7 +4,10 @@ namespace Tests\Feature;
 
 use App\Services\DeviceTrust\DeviceTrustPolicyService;
 use App\Services\DeviceTrust\InstallRatingService;
+use App\Services\DeviceTrust\InstallRestrictionService;
+use App\Services\DeviceTrust\LegacyEvidenceService;
 use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Mockery;
 use Tests\TestCase;
@@ -36,7 +39,7 @@ final class DeviceTrustRatingTest extends TestCase
         $policies = Mockery::mock(DeviceTrustPolicyService::class);
         $policies->shouldReceive('current')->andReturnUsing(fn() => $this->current);
         $policies->shouldReceive('version')->andReturnUsing(fn($v) => $this->versions[$v] ?? null);
-        $this->rating = new InstallRatingService($policies);
+        $this->rating = new InstallRatingService($policies, new LegacyEvidenceService(), new InstallRestrictionService());
     }
 
     protected function tearDown(): void
@@ -148,6 +151,115 @@ final class DeviceTrustRatingTest extends TestCase
         ]);
         self::assertSame(['days' => 1, 'services' => 1, 'bytes' => 9, 'active_seconds' => 0],
             $this->rating->evaluate($this->install)['metrics']);
+    }
+
+    private function createMigratedInstallation(): void
+    {
+        require_once database_path('migrations/2026_12_07_000002_create_device_trust_migration_anchors.php');
+        require_once database_path('migrations/2026_12_07_000004_create_device_trust_legacy_days.php');
+        (new \CreateDeviceTrustMigrationAnchors())->up();
+        (new \CreateDeviceTrustLegacyDays())->up();
+        DB::unprepared('CREATE TABLE v2_sr_device_profiles (id INTEGER PRIMARY KEY, user_id INTEGER,
+            device_id TEXT, status INTEGER, trust_level TEXT, manual_ban_until INTEGER, public_key TEXT);
+            CREATE TABLE v2_user_devices (id INTEGER PRIMARY KEY, user_id INTEGER, device_id TEXT, status INTEGER);');
+        $seat = ['id' => 1, 'user_id' => 1, 'device_id' => 'dev_old', 'status' => 1];
+        DB::table('v2_user_devices')->insert($seat);
+        DB::table('v2_sr_device_profiles')->insert($seat + ['trust_level' => 'trusted', 'public_key' => 'frozen']);
+        DB::table('v2_dt_legacy_anchors')->insert(['user_id' => 1, 'device_id' => 'dev_old',
+            'binding_row' => 1, 'profile_row' => 1, 'public_key' => 'frozen']);
+        DB::table('v2_dt_credentials')->insert(['user_id' => 1, 'install_id' => $this->install, 'binding_device_id' => 'dev_old',
+            'protocol_secret' => 'test', 'created_at' => 1, 'updated_at' => 1]);
+    }
+
+    public function test_manual_hold_follows_verified_old_device_across_accounts_but_expires_without_wiping_usage(): void
+    {
+        $this->createMigratedInstallation();
+        $t = $this->timestamp('2026-12-05 12:00:00');
+        $now = now()->timestamp;
+        // All actual qualifying use came from another account on the same installation.
+        $this->sample($t, $t + 2, [$this->obs('service', 5, $t, $t + 2)], 2, 2);
+        $profile = DB::table('v2_sr_device_profiles')->where('id', 1);
+        $profile->update(['trust_level' => 'blacklisted']);
+        self::assertSame('L1', $this->rating->evaluate($this->install)['tier']);
+        $profile->update(['manual_ban_until' => $now + 1]);
+        $held = $this->rating->evaluate($this->install);
+        self::assertSame('L0', $held['tier']);
+        self::assertContains('manual_device_restriction', $held['levels']['L1']['reasons']);
+        $other = hash('sha256', 'other key on banned account');
+        $this->sample($t, $t + 2, [$this->obs('service', 5, $t, $t + 2)], 2, 1, 1, $other);
+        self::assertSame('L1', $this->rating->evaluate($other)['tier']);
+        $profile->update(['manual_ban_until' => $now]);
+        $released = $this->rating->evaluate($this->install);
+        self::assertSame('L1', $released['tier']);
+        self::assertSame($held['metrics'], $released['metrics']);
+    }
+
+    public function test_migrated_days_are_deduplicated_by_level_and_require_new_effective_usage(): void
+    {
+        $this->createMigratedInstallation();
+        config(['device_trust.enabled' => true, 'device_trust.legacy_migration' => true,
+            'device_trust.test_user_ids' => [1], 'device_trust.legacy_history_days' => 15, 'device_trust.legacy_history_ceiling' => 3]);
+        foreach (['2026-12-02' => 3, '2026-12-03' => 2, '2026-12-04' => 1, '2026-12-05' => 1] as $date => $tier) {
+            DB::table('v2_dt_legacy_days')->insert(['user_id' => 1, 'device_id' => 'dev_old',
+                'day_start' => $this->timestamp($date), 'frozen_tier' => $tier]);
+        }
+        $rule = ['days' => 3, 'enabled' => true, 'services' => 1, 'bytes' => 5, 'active_seconds' => 2];
+        $this->current['tiers'] = array_fill_keys(['L1', 'L2', 'L3'], $rule);
+        $before = $this->rating->evaluate($this->install);
+        self::assertSame('L0', $before['tier']);
+        self::assertSame(['L1' => 0, 'L2' => 0, 'L3' => 0], $before['legacy_days']);
+        $t = $this->timestamp('2026-12-05 12:00:00');
+        $this->sample($t, $t + 2, [$this->obs('service', 5, $t, $t + 2)], 2, 2);
+        $result = $this->rating->evaluate($this->install);
+        self::assertSame(['days' => 1, 'services' => 1, 'bytes' => 5, 'active_seconds' => 2], $result['metrics']);
+        self::assertSame(['L1' => 3, 'L2' => 2, 'L3' => 1], $result['legacy_days']);
+        self::assertSame(3, $result['levels']['L2']['credited_days']);
+        self::assertSame(['days' => 1], $result['levels']['L3']['shortfall']);
+        self::assertSame('L2', $result['tier']);
+    }
+
+    public function test_operator_actions_require_admin_and_known_install_are_versioned_and_expire(): void
+    {
+        $path = '/' . collect(app('router')->getRoutes()->getRoutes())->first(function ($route) {
+            return str_ends_with($route->uri(), '/device-trust/install/restriction');
+        })->uri();
+        config(['cache.default' => 'array', 'device_trust.enabled' => true]);
+        Cache::forever('review-admin', ['id' => 71, 'is_admin' => 1]);
+        Cache::forever('ordinary-member', ['id' => 72, 'is_admin' => 0]);
+        $admin = ['Authorization' => 'review-admin'];
+        $input = ['install_id' => $this->install, 'revision' => 0, 'restricted' => true,
+            'reason' => 'Manual review', 'until' => null, 'admin_id' => 15, 'user' => ['id' => 15]];
+        $this->postJson($path, $input)->assertForbidden();
+        $this->postJson($path, $input, ['Authorization' => 'ordinary-member'])->assertForbidden();
+        $this->postJson($path, $input, $admin)->assertStatus(503);
+        require_once database_path('migrations/2026_12_07_000005_create_device_trust_restrictions.php');
+        (new \CreateDeviceTrustRestrictions())->up();
+        $this->postJson($path, $input, $admin)->assertNotFound();
+        DB::table('v2_dt_credentials')->insert(['user_id' => 2, 'install_id' => $this->install, 'binding_device_id' => $this->install,
+            'protocol_secret' => 'test', 'created_at' => 1, 'updated_at' => 1]);
+        $now = now()->timestamp;
+        $t = $now - 7;
+        $this->sample($t, $t + 2, [$this->obs('service', 5, $t, $t + 2)]);
+        foreach ([['reason' => ' '], ['restricted' => 'false'], ['until' => $now], ['revision' => -1]] as $bad) {
+            $this->postJson($path, array_replace($input, $bad), $admin)->assertStatus(422);
+        }
+        $this->postJson($path, $input, $admin)->assertOk()->assertJsonPath('data.admin_id', 71)
+            ->assertJsonPath('data.until', null)->assertJsonPath('data.revision', 1);
+        $held = $this->rating->evaluate($this->install);
+        self::assertSame('L0', $held['tier']);
+        self::assertSame('Manual review', $held['manual_restriction']['reason']);
+        $this->postJson($path, array_replace($input, ['restricted' => false]), $admin)->assertStatus(409);
+        $this->postJson($path, array_replace($input, ['revision' => 1, 'until' => $now + 10]), $admin)
+            ->assertOk()->assertJsonPath('data.revision', 2);
+        Carbon::setTestNow(Carbon::createFromTimestamp($now + 10));
+        $after = $this->rating->evaluate($this->install);
+        self::assertNull($after['manual_restriction']);
+        self::assertSame(2, $after['restriction_revision']);
+        self::assertSame('L1', $after['tier']);
+        self::assertSame($held['metrics'], $after['metrics']);
+        config(['device_trust.enabled' => false]);
+        $this->postJson($path, array_replace($input, ['revision' => 2]), $admin)->assertNotFound();
+        self::assertSame([1, 2], DB::table('v2_dt_restriction_events')->orderBy('revision')->pluck('revision')->all());
     }
 
     public function test_historical_weights_grace_and_daily_allowance_at_rule_change(): void

@@ -209,6 +209,20 @@ class DeviceTrustHandshakeTest extends TestCase
         $settings['tiers']['L2']['days'] = 1;
         $policy->save($settings, $saved['revision']);
         $tierConfig(42, $first, 'L2', 25002);
+        require_once database_path('migrations/2026_12_07_000005_create_device_trust_restrictions.php');
+        (new \CreateDeviceTrustRestrictions())->up();
+        $adminRoute = collect(app('router')->getRoutes()->getRoutes())->first(function ($route) {
+            return str_ends_with($route->uri(), '/device-trust/install/restriction');
+        })->uri();
+        \Illuminate\Support\Facades\Cache::forever('test-admin', ['id' => 99, 'is_admin' => 1]);
+        $action = ['install_id' => $shared['install_id'], 'revision' => 0, 'restricted' => true, 'reason' => 'manual review'];
+        $admin = ['Authorization' => 'test-admin'];
+        $this->postJson('/' . $adminRoute, $action, $admin)->assertOk()->assertJsonPath('data.revision', 1);
+        $tierConfig(41, $first, 'L0', 10809);
+        $tierConfig(42, $first, 'L0', 10809);
+        $action = array_replace($action, ['revision' => 1, 'restricted' => false, 'reason' => 'review complete']);
+        $this->postJson('/' . $adminRoute, $action, $admin)->assertOk()->assertJsonPath('data.revision', 2);
+        $tierConfig(42, $first, 'L2', 25002);
         $this->assertSame(0, (int)DB::table('v2_user')->sum('u'));
         $this->assertSame(0, (int)DB::table('v2_user')->sum('d'));
     }
@@ -275,5 +289,14 @@ class DeviceTrustHandshakeTest extends TestCase
         $legacy = $this->getJson(sprintf($this->legacyNode, 'user'))->assertOk()->json('users');
         $this->assertCount(3, $legacy);
         $this->assertEmpty(array_intersect(array_column($legacy,'uuid'), $secrets));
+
+        // Roll back the site after issuance; preserve old identities and the evidence already accepted.
+        config(['device_trust.enabled' => false]);
+        $this->postJson(self::NODE . 'sync', [], $this->nodeHeaders)->assertNotFound();
+        $this->postJson(self::NODE . 'usage', $batch, $this->nodeHeaders)->assertNotFound();
+        $this->postJson($this->appPath . '/device-trust/challenge', [], ['Authorization' => 'acct-41'])->assertNotFound();
+        $this->assertSame($legacy, $this->getJson(sprintf($this->legacyNode,'user'))->assertOk()->json('users'));
+        $this->assertSame(3, DB::table('v2_dt_usage_records')->count());
+        Bus::assertDispatchedTimes(TrafficFetchJob::class, 1);
     }
 }
