@@ -10,7 +10,6 @@ use App\Services\DeviceTrust\DeviceHardwareIdentityService;
 use App\Services\DeviceTrust\NodeCredentialService;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Carbon;
-use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Tests\TestCase;
@@ -133,6 +132,9 @@ final class DeviceTrustHardwareTest extends TestCase
         $proof = $this->proof($old);
         $registered = $this->send('hardware/bind',$proof)->assertOk()->assertJsonPath('data.state','registered')->json('data');
         self::assertMatchesRegularExpression('/^DVE_[0-9a-f]{64}$/D',$registered['device_id']);
+        $siteKey = base64_decode(config('device_trust_hardware.id_key'), true);
+        self::assertSame('DVE_' . hash_hmac('sha256', "XV2B-DVE-ID-V1\nfixture.example\nfixture\n" . $this->subject, $siteKey),
+            $registered['device_id']);
         $this->send('hardware/bind',$proof)->assertStatus(409);
         $this->send('hardware/bind',$this->proof($old,2),2)->assertOk()
             ->assertJsonPath('data.device_id',$registered['device_id'])->assertJsonPath('data.state','current');
@@ -181,9 +183,16 @@ final class DeviceTrustHardwareTest extends TestCase
             $this->send('hardware/bind',array_replace($proof,[$field=>base64_encode(random_bytes(64))]))->assertForbidden();
         }
         $this->send('hardware/bind',array_replace($proof,['subject'=>hash('sha256','self_reported')]))->assertForbidden();
+        foreach ([strtoupper($this->subject), $this->subject . "\n", substr($this->subject, 1), 'DVE_' . $this->subject] as $invalid) {
+            $this->send('hardware/bind', array_replace($proof, ['subject' => $invalid]))->assertStatus(422);
+        }
+        foreach ([rtrim($proof['public_key'], '='), rtrim($proof['public_key']) . "\n", base64_encode(random_bytes(31))] as $invalid) {
+            $this->send('hardware/bind', array_replace($proof, ['public_key' => $invalid]))->assertStatus(422);
+        }
         $this->send('hardware/bind',$proof,2)->assertStatus(409);
         $this->send('hardware/bind',$proof,4)->assertNotFound();
         $this->send('hardware/bind',$proof+['device_id'=>'DVE_'.str_repeat('a',64)])->assertStatus(422);
+        $this->send('hardware/bind',$proof+['user'=>['id'=>2]])->assertStatus(422);
         $this->send('hardware/challenge',['provider'=>'unsupported','public_key'=>$this->pub($pair)])->assertStatus(422);
         config(['device_trust_hardware.site_id'=>'other-site']);
         $this->send('hardware/bind',$proof)->assertStatus(503)->assertJsonPath('code','hardware_identity_scope_changed');
@@ -204,8 +213,9 @@ final class DeviceTrustHardwareTest extends TestCase
         $this->seat(1,$old);
         $this->send('hardware/bind',$this->proof($old))->assertOk();
         $this->requestConfig($old)->assertStatus(202);
+        $winningChallenge = $this->proof($new);
         $earlierChallenge = $this->proof($stale);
-        $this->send('hardware/bind',$this->proof($new))->assertOk();
+        $this->send('hardware/bind',$winningChallenge)->assertOk();
         $this->send('hardware/bind',$earlierChallenge)->assertStatus(409);
         $this->send('hardware/bind',$this->proof($old))->assertStatus(409);
         UserDevice::unbindDevice(1,$this->fingerprint($old));

@@ -58,7 +58,7 @@ final class DeviceHardwareIdentityService
         $signature = $this->decode($input['signature'], 64);
         return DB::transaction(function () use ($account, $site, $secret, $attestor, $install, $key, $input, $attestation, $signature) {
             $this->lockAccount($account);
-            $this->checkScope($site, $secret);
+            $this->checkScope($site, $secret, true);
             $requests = DB::table(self::CHALLENGES)->where('nonce', $input['challenge_id'])->where('user_id', $account)
                 ->where('provider', $input['provider'])->where('install_id', $install)->where('expires_at', '>', now()->timestamp);
             $request = $requests->lockForUpdate()->first();
@@ -92,13 +92,18 @@ final class DeviceHardwareIdentityService
                 $this->assertUnusedInstall($install);
             }
             $this->authorizeSeat($account, $owner, $install, $row->current_install_id);
+            // A cutover consumes the authority of all tickets already issued for this identity.
+            // A genuinely later recovery must obtain a fresh challenge after this transition.
+            if ($created || $replacing) {
+                $issuedThrough = max((int)$request->seq, (int)DB::table(self::CHALLENGES)->max('seq'));
+                $devices->update(['current_install_id' => $install, 'last_challenge' => $issuedThrough]);
+            }
             if ($replacing) {
                 $credentials = DB::table('v2_dt_credentials')->where('install_id', $owner)->whereNull('revoked_at')
                     ->orderBy('id')->lockForUpdate()->get(['id','generation']);
                 foreach ($credentials as $credential) {
                     app(DeviceCredentialRotation::class)->rotate((int)$credential->id, (int)$credential->generation);
                 }
-                $devices->update(['current_install_id' => $install, 'last_challenge' => $request->seq]);
             }
             if ($holder->device_id === null) {
                 DB::table(self::KEYS)->where('install_id', $install)->update(['device_id' => $device]);
@@ -257,11 +262,18 @@ final class DeviceHardwareIdentityService
         return [$site, $secret, $attestor];
     }
 
-    private function checkScope(string $site, string $key): void
+    private function checkScope(string $site, string $key, bool $binding = false): void
     {
         $check = hash_hmac('sha256', "XV2B-DVE-SCOPE-V1\n" . $site, $key);
-        DB::table(self::SCOPE)->insertOrIgnore(['id' => 1, 'key_check' => $check]);
-        if (!hash_equals($check, (string)DB::table(self::SCOPE)->where('id', 1)->value('key_check'))) {
+        // A bind must see all already-issued tickets before it fences competing recoveries.
+        // Ordinary challenges share this lock. Ordinary config and node usage never need it.
+        $scope = DB::table(self::SCOPE)->where('id', 1)->lock($binding);
+        $stored = (clone $scope)->value('key_check');
+        if ($stored === null) {
+            DB::table(self::SCOPE)->insertOrIgnore(['id' => 1, 'key_check' => $check]);
+            $stored = $scope->value('key_check');
+        }
+        if (!hash_equals($check, (string)$stored)) {
             throw new HttpException(503, 'hardware_identity_scope_changed');
         }
     }

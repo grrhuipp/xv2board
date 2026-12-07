@@ -24,8 +24,11 @@ final class DeviceTrustHardwareController extends Controller
     {
         $headers = ['Cache-Control' => 'private, no-store', 'Vary' => 'Authorization'];
         try {
-            $input = $request->json()->all();
-            unset($input['user']); // Set by smart_route_auth; never take the account from the request body.
+            // Read proof strings before middleware trimming. The account is supplied separately by smart_route_auth.
+            $input = json_decode($request->getContent(), true, 8);
+            if (!is_array($input)) {
+                throw new HttpException(422, 'invalid_hardware_fields');
+            }
             $result = $handler((int)$request->input('user.id'), $input);
             return response()->json(['code' => 'ok', 'data' => $result], 200, $headers);
         } catch (HttpException $e) {
