@@ -1,0 +1,215 @@
+<?php
+
+declare(strict_types=1);
+
+namespace App\Services\DeviceTrust;
+
+use Carbon\CarbonImmutable;
+use Generator;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
+
+final class InstallRatingService
+{
+    private DeviceTrustPolicyService $policies;
+
+    public function __construct(DeviceTrustPolicyService $policies)
+    {
+        $this->policies = $policies;
+    }
+
+    /** Read-only rating of one proved installation across all its accounts and nodes. */
+    public function evaluate(string $installId): array
+    {
+        return DB::transaction(function () use ($installId) {
+            $current = $this->policies->current();
+            $now = CarbonImmutable::instance(now(config('app.timezone')));
+            $first = $now->startOfDay()->subDays($current['window_days'] - 1);
+            $metrics = ['days' => 0, 'services' => 0, 'bytes' => 0, 'active_seconds' => 0];
+            $hasEffectiveUsage = false;
+            if ($current['enabled']) {
+                [$metrics, $hasEffectiveUsage] = $this->measure($installId, $first, $now);
+            }
+            $restricted = $current['enabled'] && $this->manuallyRestricted($installId, $now->timestamp);
+
+            $tier = 'L0';
+            $levels = [];
+            foreach (['L1', 'L2', 'L3'] as $name) {
+                $rule = $current['tiers'][$name];
+                $thresholds = array_intersect_key($rule, $metrics);
+                $missing = [];
+                foreach ($thresholds as $key => $threshold) {
+                    if ($metrics[$key] < $threshold) {
+                        $missing[$key] = $threshold - $metrics[$key];
+                    }
+                }
+                $reasons = [];
+                if (!$current['enabled']) {
+                    $reasons[] = 'rating_disabled';
+                }
+                if (!$rule['enabled']) {
+                    $reasons[] = 'level_disabled';
+                }
+                if (!$hasEffectiveUsage) {
+                    $reasons[] = 'no_effective_usage';
+                }
+                if ($restricted) {
+                    $reasons[] = 'manual_device_restriction';
+                }
+                if ($missing) {
+                    $reasons[] = 'thresholds_not_met';
+                }
+                if (!$reasons) {
+                    $tier = $name;
+                }
+                $levels[$name] = ['enabled' => $rule['enabled'], 'eligible' => !$reasons,
+                    'thresholds' => $thresholds, 'shortfall' => $missing, 'reasons' => $reasons];
+            }
+            return ['tier' => $tier, 'enabled' => $current['enabled'], 'install_id' => $installId,
+                'metrics' => $metrics, 'levels' => $levels, 'revision' => $current['revision'],
+                'rule_version' => $current['rule_version'], 'window_days' => $current['window_days'],
+                'window_from' => $first->timestamp, 'evaluated_at' => $now->timestamp];
+        });
+    }
+
+    /** Only an exact proven seat can carry an old operator restriction into this installation. */
+    private function manuallyRestricted(string $installId, int $now): bool
+    {
+        if (!Schema::hasColumn('v2_sr_device_profiles', 'trust_level')) {
+            return false;
+        }
+        $profiles = DB::table('v2_dt_credentials as c')
+            ->join('v2_sr_device_profiles as sr', function ($join) {
+                $join->on('sr.user_id', '=', 'c.user_id')->on('sr.device_id', '=', 'c.binding_device_id');
+            })->where('c.install_id', $installId);
+        if (Schema::hasColumn('v2_sr_device_profiles', 'manual_ban_until')) {
+            // Automatic probe penalties and expired operator restrictions do not carry over.
+            $profiles->where('sr.manual_ban_until', '>', $now);
+        } else {
+            // Older schemas cannot distinguish an unresolved blacklist from an operator hold.
+            $profiles->where('sr.trust_level', 'blacklisted');
+        }
+        $withAnchors = Schema::hasTable('v2_dt_legacy_anchors');
+        return $profiles->where(function ($query) use ($withAnchors) {
+            $query->whereColumn('c.binding_device_id', 'c.install_id');
+            if ($withAnchors) {
+                $query->orWhereExists(function ($anchor) {
+                    $anchor->selectRaw('1')->from('v2_dt_legacy_anchors as a')
+                        ->whereColumn('a.user_id', 'sr.user_id')->whereColumn('a.device_id', 'sr.device_id')
+                        ->whereColumn('a.profile_row', 'sr.id')->whereColumn('a.public_key', 'sr.public_key');
+                });
+            }
+        })->exists();
+    }
+
+    private function measure(string $installId, CarbonImmutable $first, CarbonImmutable $now): array
+    {
+        $versions = [];
+        $services = [];
+        $days = $bytes = $fraction = $timeUnits = 0;
+        $dayEnd = 0;
+        $events = [];
+        $hasEffectiveUsage = false;
+
+        foreach ($this->samples($installId, $first->timestamp, $now->timestamp) as $sample) {
+            $version = (int)$sample->rule_version;
+            if (!array_key_exists($version, $versions)) {
+                $versions[$version] = $this->policies->version($version);
+            }
+            $policy = $versions[$version];
+            $start = (int)$sample->started_at;
+            if (!$policy || !$policy['scorable'] || $start < $policy['effective_from']
+                || ($policy['effective_until'] !== null && $sample->ended_at > $policy['effective_until'])) {
+                continue;
+            }
+            $observations = json_decode($sample->observations, true, 16, JSON_THROW_ON_ERROR);
+            if (!$observations) {
+                continue;
+            }
+
+            if ($start >= $dayEnd) {
+                $timeUnits += $this->dailyTime($events, $versions);
+                $events = [];
+                $dayEnd = CarbonImmutable::createFromTimestamp($start, $now->getTimezone())
+                    ->startOfDay()->addDay()->timestamp;
+                ++$days;
+            }
+            // Each version covers a disjoint time range. Do not extend a reading grace
+            // beyond that range, this site's local midnight or the evaluation time.
+            $limit = min($now->timestamp, $dayEnd, $policy['effective_until'] ?? PHP_INT_MAX);
+            foreach ($observations as $item) {
+                $service = $item['service_id'];
+                $weight = $service === null ? 100 : ($policy['weight_percent_by_service'][$service] ?? 100);
+                if ($weight === 0) {
+                    continue;
+                }
+
+                $hasEffectiveUsage = true;
+                if ($service !== null) {
+                    $services[$service] = true;
+                }
+                // Carry fractional bytes across samples so chunking cannot change a rating.
+                $weighted = ($item['bytes_up'] + $item['bytes_down']) * $weight + $fraction;
+                $fraction = $weighted % 100;
+                $increment = intdiv($weighted, 100);
+                $bytes += min(PHP_INT_MAX - $bytes, $increment);
+
+                foreach ($item['active'] as [$from, $until]) {
+                    $until = min($until + $policy['reading_grace_seconds'], $limit);
+                    $events[$version][$from][$weight] = ($events[$version][$from][$weight] ?? 0) + 1;
+                    $events[$version][$until][$weight] = ($events[$version][$until][$weight] ?? 0) - 1;
+                }
+            }
+        }
+        $timeUnits += $this->dailyTime($events, $versions);
+        return [['days' => $days, 'services' => count($services), 'bytes' => $bytes,
+            'active_seconds' => intdiv($timeUnits, 100)], $hasEffectiveUsage];
+    }
+
+    /** Weighted union in hundredths of a second. Concurrent services count at the highest active weight. */
+    private function dailyTime(array $events, array $versions): int
+    {
+        $credited = 0;
+        foreach ($events as $version => $timeline) {
+            ksort($timeline, SORT_NUMERIC);
+            $open = [];
+            $previous = $highest = $units = 0;
+            foreach ($timeline as $timestamp => $changes) {
+                $units += ($timestamp - $previous) * $highest;
+                foreach ($changes as $weight => $change) {
+                    $open[$weight] = ($open[$weight] ?? 0) + $change;
+                    if ($open[$weight] === 0) {
+                        unset($open[$weight]);
+                    }
+                }
+                $highest = $open ? max(array_keys($open)) : 0;
+                $previous = $timestamp;
+            }
+            // A new same-day policy shares the already consumed daily allowance.
+            $cap = $versions[$version]['daily_active_cap_seconds'];
+            $credited += $cap > 0 ? min($units, max(0, $cap * 100 - $credited)) : $units;
+        }
+        return $credited;
+    }
+
+    /** Read in event-time order, keeping at most one day of interval endpoints in memory. */
+    private function samples(string $installId, int $first, int $now): Generator
+    {
+        $lastStart = $first;
+        $lastId = 0;
+        do {
+            $rows = DB::table('v2_dt_usage_records')->where('install_id', $installId)
+                ->whereBetween('started_at', [$lastStart, $now])->where('ended_at', '<=', $now)
+                ->where(function ($query) use ($lastStart, $lastId) {
+                    $query->where('started_at', '>', $lastStart)->orWhere('id', '>', $lastId);
+                })
+                ->orderBy('started_at')->orderBy('id')->limit(256)
+                ->get(['id', 'started_at', 'ended_at', 'observations', 'rule_version']);
+            foreach ($rows as $row) {
+                $lastStart = (int)$row->started_at;
+                $lastId = (int)$row->id;
+                yield $row;
+            }
+        } while ($rows->count() === 256);
+    }
+}

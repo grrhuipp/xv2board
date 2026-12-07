@@ -1,0 +1,22 @@
+<?php
+
+namespace App\Http\Routes\V1;
+
+use App\Http\Middleware\DeviceTrustPilotEnabled;
+use Illuminate\Contracts\Routing\Registrar;
+
+class DeviceTrustPolicyAdminRoute
+{
+    public function map(Registrar $router)
+    {
+        $router->group([
+            'prefix' => config('v2board.secure_path', config('v2board.frontend_admin_path', hash('crc32b', config('app.key')))),
+            'middleware' => [DeviceTrustPilotEnabled::class, 'admin', 'log'],
+        ], function ($router) {
+            $router->get('device-trust/policy', 'V1\Admin\DeviceTrustPolicyController@fetch');
+            $router->post('device-trust/policy', 'V1\Admin\DeviceTrustPolicyController@save');
+            $router->get('device-trust/install/{install}/rating', 'V1\Admin\DeviceTrustPolicyController@rating')
+                ->where('install', '[0-9a-f]{64}');
+        });
+    }
+}

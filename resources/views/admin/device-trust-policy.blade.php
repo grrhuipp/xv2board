@@ -1,0 +1,162 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>安装设备试点评级</title>
+    <link href="/assets/admin/smart-route.css?v={{filemtime(public_path('assets/admin/smart-route.css'))}}" rel="stylesheet">
+    <script defer src="/assets/admin/alpine-3.14.3.min.js"></script>
+    <style>
+        [x-cloak]{display:none!important}body{background:#f6f8fb;color:#192a45}.policy{max-width:68rem;margin:auto;padding:1.25rem;font:15px/1.6 system-ui,sans-serif}
+        .policy h1{font-size:1.8rem}.policy h2{font-size:1.15rem;margin:0 0 .6rem}.policy .card{margin:1rem 0}
+        .policy .row{display:flex;flex-wrap:wrap;gap:.75rem;align-items:end}.policy label{display:grid;gap:.25rem}.policy label.check{display:flex;align-items:center}
+        .policy input:not([type=checkbox]),.policy select,.policy textarea{border:1px solid #94a3b8;border-radius:.4rem;padding:.4rem;color:inherit;background:white;max-width:100%}
+        .policy input[type=number]{width:9rem}.policy .scroll{overflow-x:auto}.policy th,.policy td{text-align:left;padding:.35rem}
+        .policy .item{border-top:1px solid #dbe3ed;padding:.75rem 0}.policy .message{white-space:pre-wrap}.policy button:disabled{opacity:.55}
+        .policy pre{white-space:pre-wrap;overflow-wrap:anywhere}
+    </style>
+</head>
+<body>
+<main class="policy" x-data="deviceTrustPolicy()" x-init="load()">
+    <a href="/{{$secure_path}}/smart-route#upgrade">← 返回 App 行为评级</a>
+    <h1>安装设备试点评级</h1>
+    <p>评级依照节点上报的真实使用记录。门槛修改立即用于下一次评估，分组和计分口径修改从新规则生效起使用。</p>
+    <div class="message" role="status" aria-live="polite" x-text="status"></div>
+    <noscript>请启用 JavaScript 以读取管理员设置。</noscript>
+    <template x-if="settings">
+    <form @submit.prevent="save()">
+        <fieldset :disabled="busy" style="border:0;padding:0">
+        <section class="card">
+            <h2>评估范围</h2>
+            <label class="check"><input type="checkbox" x-model="settings.enabled"> 启用试点评级和节点分类</label>
+            <div class="row">
+                <label>回看天数<input type="number" required min="1" max="366" x-model.number="settings.window_days"></label>
+                <label>阅读宽限（秒）<input type="number" required min="0" max="86400" x-model.number="settings.reading_grace_seconds"></label>
+                <label>单日活跃上限（秒）<input type="number" required min="0" max="86400" x-model.number="settings.daily_active_cap_seconds"></label>
+            </div>
+            <small>单日活跃上限填 0 可取消上限。</small>
+        </section>
+        <section class="card">
+            <h2>升级门槛</h2>
+            <p>满足该等级启用的全部条件才能领到对应入口。条件填 0 可跳过该项。</p>
+            <div class="scroll"><table><thead><tr><th>等级</th><th>使用日</th><th>服务数</th><th>有效流量（字节）</th><th>活跃时长（秒）</th></tr></thead><tbody>
+                <template x-for="tier in tiers" :key="tier"><tr>
+                    <td><label class="check"><input type="checkbox" x-model="settings.tiers[tier].enabled"><span x-text="tier"></span></label></td>
+                    <template x-for="col in columns" :key="col.key"><td>
+                        <input type="number" required min="0" :max="col.max" :aria-label="tier+' '+col.name" x-model.number="settings.tiers[tier][col.key]">
+                    </td></template>
+                </tr></template>
+            </tbody></table></div>
+        </section>
+        <section class="card">
+            <h2>服务分组与灰名单</h2>
+            <p>同组域名和 IP 按一个服务统计。域名匹配其子域，多个规则命中时取最长匹配。权重填 0 即加入零计分灰名单。</p>
+            <template x-for="(group, i) in settings.groups" :key="i"><div class="item">
+                <div class="row">
+                    <label>名称<input required maxlength="100" x-model="group.name" placeholder="YouTube"></label>
+                    <label>固定标识<input required maxlength="64" pattern="[a-z][a-z0-9_-]*" x-model="group.key" placeholder="youtube"></label>
+                    <label>计分权重（%）<input type="number" required min="0" max="100" x-model.number="group.weight_percent"></label>
+                </div>
+                <div class="row">
+                    <label>域名，每行一个<textarea rows="3" :value="group.domains.join('\n')" @change="group.domains=lines($event.target.value)" placeholder="youtube.com"></textarea></label>
+                    <label>IP，每行一个<textarea rows="3" :value="group.ips.join('\n')" @change="group.ips=lines($event.target.value)"></textarea></label>
+                    <button type="button" class="btn-back" @click="settings.groups.splice(i,1)">移除分组</button>
+                </div>
+            </div></template>
+            <button type="button" class="btn-back" @click="settings.groups.push({name:'',key:'',weight_percent:100,domains:[],ips:[]})">添加服务分组</button>
+        </section>
+        <section class="card">
+            <h2>试点入口</h2>
+            <p>每行选择一个试点节点和一个等级。L0 未指定时使用该节点已配置的 L0 测试地址。跨等级的主机和端口需分开；域名别名、共用源站及旧订阅已公开的地址，请在部署时一并核对。</p>
+            <template x-for="(entry, i) in settings.entries" :key="i"><div class="item row">
+                <label>等级<select x-model="entry.tier"><template x-for="tier in ['L0', ...tiers]"><option x-text="tier"></option></template></select></label>
+                <label>节点 ID<input type="number" required min="1" x-model.number="entry.node_id"></label>
+                <label>公开入口域名或 IP<input required x-model="entry.host"></label>
+                <label>端口<input type="number" required min="1" max="65535" x-model.number="entry.port"></label>
+                <label>TLS SNI（可选）<input :value="entry.sni || ''" @input="entry.sni=$event.target.value.trim() || null"></label>
+                <button type="button" class="btn-back" @click="settings.entries.splice(i,1)">移除入口</button>
+            </div></template>
+            <button type="button" class="btn-back" @click="settings.entries.push({tier:'L0',node_id:null,host:'',port:443,sni:null})">添加入口</button>
+        </section>
+        <div class="row">
+            <button type="submit" class="btn-primary">保存设置</button>
+            <button type="button" class="btn-back" @click="load()">重新读取</button>
+            <small x-text="'设置修订 '+revision+' · 分类版本 '+ruleVersion"></small>
+        </div>
+        </fieldset>
+    </form></template>
+    <section class="card" x-show="settings" x-cloak>
+        <h2>查看安装评级</h2>
+        <form class="row" @submit.prevent="lookup()">
+            <label>安装指纹<input required pattern="[a-f0-9]{64}" maxlength="64" x-model="install" style="width:28rem"></label>
+            <button class="btn-back" :disabled="checking">查看评级</button>
+        </form>
+        <p role="status" x-text="ratingStatus"></p>
+        <template x-if="rating"><div>
+            <p><strong x-text="'当前等级 '+rating.tier"></strong> <span x-text="' · 最近 '+rating.window_days+' 天'"></span></p>
+            <p x-text="columns.map(c=>c.name+' '+rating.metrics[c.key]).join('　')"></p>
+            <template x-for="tier in tiers" :key="tier"><p>
+                <strong x-text="tier"></strong>
+                <span x-text="explain(rating,tier)"></span>
+            </p></template>
+        </div></template>
+    </section>
+</main>
+<script>
+function deviceTrustPolicy() {
+    return {
+        securePath: @json($secure_path), settings:null, revision:0, ruleVersion:1, status:'正在读取…',
+        busy:false, tiers:['L1','L2','L3'], install:'', checking:false, rating:null, ratingStatus:'',
+        columns:[{key:'days',name:'使用日',max:366},{key:'services',name:'服务数',max:1000000},
+            {key:'bytes',name:'流量字节',max:9007199254740991},{key:'active_seconds',name:'活跃秒数',max:31622400}],
+        lines(text) { return text.split(/\r?\n/).map(s=>s.trim()).filter(Boolean); },
+        explain(rating, tier) {
+            const level=rating.levels[tier];
+            if(!rating.enabled) return '试点评级已关闭';
+            if(!level.enabled) return '该等级已关闭';
+            if(level.eligible) return '已符合条件';
+            const missing=this.columns.filter(c=>level.shortfall[c.key]>0)
+                .map(c=>c.name+'还需 '+level.shortfall[c.key]);
+            return missing.length?missing.join('，'):'等待有效使用记录';
+        },
+        async api(path, data) {
+            let auth=localStorage.getItem('authorization')||localStorage.getItem('auth_data');
+            if(!auth) {
+                const cookie=document.cookie.split(';').map(v=>v.trim()).find(v=>/^(authorization|auth_data)=/.test(v));
+                if(cookie) auth=decodeURIComponent(cookie.slice(cookie.indexOf('=')+1));
+            }
+            if(!auth) throw new Error('请先登录主后台，再刷新本页。');
+            const response=await fetch('/api/v1/'+this.securePath+'/device-trust/'+path,{
+                method:data===undefined?'GET':'POST',cache:'no-store',
+                headers:{'Accept':'application/json','Content-Type':'application/json',authorization:auth},
+                body:data===undefined?undefined:JSON.stringify(data)
+            });
+            const json=await response.json().catch(()=>null);
+            if(!response.ok || !json?.data) throw new Error(json?.message || '读取失败（HTTP '+response.status+'）');
+            return json.data;
+        },
+        apply(snapshot) { this.settings=snapshot.settings; this.revision=snapshot.revision; this.ruleVersion=snapshot.rule_version; },
+        async load() {
+            this.busy=true;
+            try { this.apply(await this.api('policy')); this.status=''; }
+            catch(e){ this.status=e.message; }
+            finally { this.busy=false; }
+        },
+        async save() {
+            this.busy=true;
+            try {
+                this.apply(await this.api('policy',{revision:this.revision,settings:this.settings}));
+                this.status='设置已保存，修订 '+this.revision+'。'; this.rating=null;
+            } catch(e){ this.status=e.message; }
+            finally { this.busy=false; }
+        },
+        async lookup() {
+            this.checking=true; this.rating=null; this.ratingStatus='';
+            try { this.rating=await this.api('install/'+this.install+'/rating'); }
+            catch(e){ this.ratingStatus=e.message; }
+            finally { this.checking=false; }
+        }
+    };
+}
+</script>
+</body>
+</html>

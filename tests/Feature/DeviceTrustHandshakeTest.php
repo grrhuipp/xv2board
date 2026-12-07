@@ -109,9 +109,12 @@ class DeviceTrustHandshakeTest extends TestCase
         $this->assertSame($before, $legacy());
     }
 
-    private function requestConfig(int $id, string $pair)
+    private function requestConfig(int $id, string $pair, bool $supportsTiers = false)
     {
         $auth = ['Authorization'=>"acct-$id"];
+        if ($supportsTiers) {
+            $auth['X-Device-Trust-Tiers'] = '1';
+        }
         $key = ['public_key'=>base64_encode(sodium_crypto_sign_publickey($pair))];
         $route = $this->appPath . '/device-trust/';
         $challenge = $this->postJson($route . 'challenge', $key, $auth)->assertOk()->json('data');
@@ -119,6 +122,95 @@ class DeviceTrustHandshakeTest extends TestCase
         return $this->postJson($route . 'config', $key + [
             'challenge_id'=>$challenge['challenge_id'], 'signature'=>$proof,
         ], $auth);
+    }
+
+    public function test_installation_evidence_controls_entry_rotation_and_never_changes_account_quota()
+    {
+        $this->migratePilot();
+        require_once database_path('migrations/2026_12_07_000003_create_device_trust_policies.php');
+        (new \CreateDeviceTrustPolicies())->up();
+        config(['device_trust.enabled' => true]);
+        $policy = app(\App\Services\DeviceTrust\DeviceTrustPolicyService::class);
+        $settings = $policy->adminSettings()['settings'];
+        $settings['enabled'] = true;
+        foreach (['L1' => 1, 'L2' => 2, 'L3' => 3] as $tier => $services) {
+            $settings['tiers'][$tier] = [
+                'enabled' => true, 'days' => 1, 'services' => $services, 'bytes' => 1, 'active_seconds' => 0,
+            ];
+            $settings['entries'][] = ['tier' => $tier, 'node_id' => 7, 'host' => '127.0.0.1',
+                'port' => 24000 + $services, 'sni' => null];
+        }
+        $saved = $policy->save($settings, 0);
+        $this->assertSame(2, $saved['rule_version']);
+        $first = sodium_crypto_sign_keypair();
+        $second = sodium_crypto_sign_keypair();
+        foreach ([[41,$first], [42,$first], [41,$second]] as [$account,$key]) {
+            DB::table('v2_user_devices')->insert(['user_id' => $account, 'status' => 1,
+                'device_id' => hash('sha256', sodium_crypto_sign_publickey($key))]);
+            $this->requestConfig($account, $key, true)->assertStatus(202);
+        }
+        $ack = function ($snap) {
+            return $this->postJson(self::NODE . 'ack', ['revision' => $snap['revision'],
+                'digest' => $snap['digest'], 'loaded_count' => count($snap['credentials'])], $this->nodeHeaders);
+        };
+        $old = $this->postJson(self::NODE . 'sync', [], $this->nodeHeaders)->assertOk()->json();
+        $this->assertArrayNotHasKey('observation_policy', $old);
+        $ack($old)->assertOk();
+        $tierConfig = function ($account, $key, $tier, $port) {
+            return $this->requestConfig($account, $key, true)->assertOk()->assertJsonPath('data.tier', $tier)
+                ->assertJsonPath('data.proxies.0.port', $port)->json('data');
+        };
+        $shared = $tierConfig(41, $first, 'L0', 10809);
+        $other = $tierConfig(42, $first, 'L0', 10809);
+        $headers = $this->nodeHeaders + ['X-Observation-Policy' => '1'];
+        $sync = fn() => $this->postJson(self::NODE . 'sync', [], $headers)->assertOk()->json();
+        $offered = $sync();
+        // Change classification before ACK. A node cannot ACK its previous view.
+        $settings['groups'] = [['key'=>'probe', 'name'=>'Probe', 'weight_percent'=>0,
+            'domains'=>['speed.example.test'], 'ips'=>[]]];
+        $saved = $policy->save($settings, $saved['revision']);
+        $ack($offered)->assertStatus(409);
+        $snap = $sync();
+        $this->assertSame(3, $snap['observation_policy']['rule_version']);
+        $started = self::AT + 1;
+        Carbon::setTestNow(Carbon::createFromTimestamp($started));
+        $ack($snap)->assertOk();
+        Carbon::setTestNow(Carbon::createFromTimestamp($started + 5));
+        $siteKey = base64_decode($snap['observation_policy']['hmac_key']);
+        $make = function ($credential, $service, $seq) use ($started) {
+            return ['sample_id' => sprintf('10000000-0000-4000-8000-%012d',$seq),
+                'credential_id' => $credential, 'generation' => 1, 'protocol' => 'vless',
+                'started_at' => $started, 'ended_at' => $started + 1,
+                'bytes_up' => 5, 'bytes_down' => 5, 'rule_version' => 3,
+                'observations' => [['service_id' => $service, 'bytes_up' => 5, 'bytes_down' => 5, 'active' => []]]];
+        };
+        $batch = ['schema_version' => 1, 'batch_id' => '10000000-0000-4000-8000-000000000010',
+            'records' => [$make($shared['credential_id'], hash_hmac('sha256','domain:one.test',$siteKey),1),
+                $make($other['credential_id'], hash_hmac('sha256','domain:two.test',$siteKey),2),
+                $make($shared['credential_id'], $snap['observation_policy']['groups'][0]['service_id'],3)]];
+        $preAck = $batch;
+        $preAck['records'][0]['started_at'] = self::AT;
+        $this->postJson(self::NODE . 'usage', $preAck, $this->nodeHeaders)->assertStatus(422)
+            ->assertJsonPath('error', 'node_outside_rule_grant');
+        $this->postJson(self::NODE . 'usage', $batch, $this->nodeHeaders)->assertOk()->assertJsonPath('records_inserted',3);
+        $this->postJson(self::NODE . 'usage', $batch, $this->nodeHeaders)->assertOk()->assertJsonPath('records_inserted',0);
+        $tierConfig(41, $first, 'L2', 24002);
+        $tierConfig(42, $first, 'L2', 24002);
+        $tierConfig(41, $second, 'L0', 10809);
+        $this->requestConfig(41, $first)->assertOk()->assertJsonPath('data.tier','L0');
+        $metrics = app(\App\Services\DeviceTrust\InstallRatingService::class)->evaluate($shared['install_id']);
+        $this->assertSame(['days'=>1,'services'=>2,'bytes'=>20,'active_seconds'=>0], $metrics['metrics']);
+        $settings['tiers']['L2']['days'] = 30;
+        $settings['entries'][1]['port'] = 25002; // Newly rotated protected address.
+        $saved = $policy->save($settings, $saved['revision']);
+        $this->assertSame(3, $saved['rule_version']);
+        $tierConfig(41, $first, 'L1', 24001);
+        $tierConfig(41, $second, 'L0', 10809);
+        $settings['tiers']['L2']['days'] = 1;
+        $policy->save($settings, $saved['revision']);
+        $tierConfig(42, $first, 'L2', 25002);
+        $this->assertSame(0, (int)DB::table('v2_user')->sum('u'));
+        $this->assertSame(0, (int)DB::table('v2_user')->sum('d'));
     }
 
     public function test_app_node_roundtrip_preserves_account_billing_and_device_attribution()

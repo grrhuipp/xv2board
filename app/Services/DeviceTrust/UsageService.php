@@ -50,7 +50,15 @@ final class UsageService
             return 0;
         }
         abort_if($s['started_at'] < $now - 90 * 86400 || $s['ended_at'] > $now, 422, 'sample_outside_retention');
-        abort_unless($s['rule_version'] === (int)config('device_trust.rule_version', 1), 422, 'unknown_rule_version');
+        if ($s['rule_version'] !== 1) {
+            $policy = app(DeviceTrustPolicyService::class)->version($s['rule_version']);
+            abort_unless($policy !== null && $policy['scorable'], 422, 'unknown_rule_version');
+            abort_if($s['started_at'] < $policy['effective_from']
+                || ($policy['effective_until'] !== null && $s['ended_at'] > $policy['effective_until']),
+                422, 'sample_outside_rule_window');
+            abort_unless($nodes->hasRuleLease($nodeId, $s['rule_version'], $s['started_at'], $s['ended_at']),
+                422, 'node_outside_rule_grant');
+        }
 
         // Validate the acknowledged credential over this sample's entire interval.
         // The node cannot choose an account or an install in its request.

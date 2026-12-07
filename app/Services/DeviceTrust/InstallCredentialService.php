@@ -15,7 +15,8 @@ final class InstallCredentialService
 {
     private const CHALLENGE_TTL = 120;
 
-    public function __construct(private NodeCredentialService $nodes, private LegacyMigrationService $migration)
+    public function __construct(private NodeCredentialService $nodes, private LegacyMigrationService $migration,
+        private DeviceTrustPolicyService $policy, private InstallRatingService $ratings)
     {
     }
 
@@ -46,7 +47,8 @@ final class InstallCredentialService
         }, 3);
     }
 
-    public function config(int $userId, $encodedPublicKey, $id, $encodedSignature, $legacyId = null, $encodedLegacySignature = null): array
+    public function config(int $userId, $encodedPublicKey, $id, $encodedSignature, $legacyId = null,
+        $encodedLegacySignature = null, bool $supportsTiers = false): array
     {
         $key = $this->decode($encodedPublicKey, 32);
         $signature = $this->decode($encodedSignature, 64);
@@ -61,7 +63,7 @@ final class InstallCredentialService
             throw new HttpException(403, 'invalid_device_proof');
         }
 
-        return DB::transaction(function () use ($userId, $install, $id, $legacyId, $legacySignature, $message) {
+        return DB::transaction(function () use ($userId, $install, $id, $legacyId, $legacySignature, $message, $supportsTiers) {
             [, $binding, $anchor, $credential] = $this->lockBinding($userId, $install, $legacyId);
             if ($legacyId !== null && !sodium_crypto_sign_verify_detached($legacySignature, $message, base64_decode($anchor->public_key, true))) {
                 throw new HttpException(403, 'invalid_legacy_device_proof');
@@ -95,8 +97,9 @@ final class InstallCredentialService
 
             $proxies = [];
             $leases = [];
+            $tier = $supportsTiers ? $this->ratings->evaluate($install)['tier'] : 'L0';
             foreach ($this->nodes->readyNodes((int)$credential->id, (int)$credential->generation) as $node) {
-                $proxy = $this->publicProxy($node);
+                $proxy = $this->publicProxy($node, $tier);
                 if ($proxy !== null) {
                     $proxies[] = $proxy;
                     $leases[] = (int)$node->pilot_lease_until;
@@ -113,7 +116,7 @@ final class InstallCredentialService
             }
             unset($proxy);
             return ['code' => 'ok', 'data' => [
-                'install_id' => $install, 'tier' => 'L0', 'credential_id' => (string)$credential->id,
+                'install_id' => $install, 'tier' => $tier, 'credential_id' => (string)$credential->id,
                 'generation' => (int)$credential->generation, 'valid_until' => min($leases), 'proxies' => $proxies,
             ]];
         }, 3);
@@ -189,11 +192,11 @@ final class InstallCredentialService
         ]];
     }
 
-    private function publicProxy($node): ?array
+    private function publicProxy($node, string $tier): ?array
     {
-        $cfg = config('device_trust.nodes.' . (int)$node->id, []);
-        $host = $cfg['l0_host'] ?? null;
-        $port = filter_var($cfg['l0_port'] ?? null, FILTER_VALIDATE_INT, [
+        $entry = $this->policy->entry((int)$node->id, $tier);
+        $host = $entry['host'] ?? null;
+        $port = filter_var($entry['port'] ?? null, FILTER_VALIDATE_INT, [
             'options' => ['min_range' => 1, 'max_range' => 65535],
         ]);
         if (!is_string($host) || !$this->validHost($host) || $port === false || $node->protocol !== 'vless'
@@ -208,7 +211,7 @@ final class InstallCredentialService
             'port' => $port, 'network' => 'tcp', 'udp' => false,
         ];
         if ((int)$node->tls === 1) {
-            $sni = $cfg['l0_sni'] ?? $host;
+            $sni = $entry['sni'] ?? $host;
             if (!is_string($sni) || !$this->validHost($sni)) {
                 return null;
             }

@@ -63,6 +63,10 @@ Route::get('/' . config('v2board.secure_path', config('v2board.frontend_admin_pa
     return redirect('/' . config('v2board.secure_path', config('v2board.frontend_admin_path', hash('crc32b', config('app.key')))) . '#/subscription/analysis');
 });
 
+// A separate shell for opted-in pilot sites. All policy data is fetched through administrator APIs.
+Route::get('/' . config('v2board.secure_path', config('v2board.frontend_admin_path', hash('crc32b', config('app.key')))) . '/device-trust-policy',
+    'V1\\Admin\\DeviceTrustPolicyController@page')->middleware(\App\Http\Middleware\DeviceTrustPilotEnabled::class);
+
 // SmartRoute 管理页面
 Route::get('/' . config('v2board.secure_path', config('v2board.frontend_admin_path', hash('crc32b', config('app.key')))) . '/smart-route', function (Request $request) {
     $host = $request->header('x-forwarded-host', $request->server('HTTP_HOST'));

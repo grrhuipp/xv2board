@@ -11,6 +11,7 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 
 /** Pilot-only, full snapshots of the additional per-install VLESS principals. */
 class NodeCredentialService
@@ -18,6 +19,7 @@ class NodeCredentialService
     private const STATE = 'v2_dt_node_state';
     private const GRANTS = 'v2_dt_node_grants';
     private const CREDENTIALS = 'v2_dt_credentials';
+    private const RULE_GRANTS = 'v2_dt_node_rule_grants';
 
     public function authenticate(Request $request): int
     {
@@ -43,21 +45,22 @@ class NodeCredentialService
         return (int)$id;
     }
 
-    public function sync(int $nodeId): array
+    public function sync(int $nodeId, bool $supportsObservations = false): array
     {
-        return DB::transaction(function () use ($nodeId) {
+        return DB::transaction(function () use ($nodeId, $supportsObservations) {
             DB::table(self::STATE)->insertOrIgnore(['node_id' => $nodeId, 'lease_until' => 0]);
             $state = DB::table(self::STATE)->where('node_id', $nodeId);
             $state->lockForUpdate()->first();
             $entries = $this->eligible($this->node($nodeId))->get();
             $revision = bin2hex(random_bytes(32));
-            $digest = $this->digest($entries->all());
+            $policy = $supportsObservations ? app(DeviceTrustPolicyService::class)->nodePolicy() : null;
+            $digest = $this->digest($entries->all(), $policy);
             $state->update([
                 'offered_revision' => $revision, 'offered_digest' => $digest,
                 'offered_at' => Carbon::now()->timestamp,
             ]);
 
-            return [
+            $snapshot = [
                 'revision' => $revision, 'digest' => $digest, 'lease_seconds' => $this->leaseSeconds($nodeId),
                 'credentials' => $entries->map(static function ($entry) {
                     return [
@@ -70,6 +73,10 @@ class NodeCredentialService
                     ];
                 })->values()->all(),
             ];
+            if ($policy !== null) {
+                $snapshot['observation_policy'] = $policy;
+            }
+            return $snapshot;
         }, 3);
     }
 
@@ -98,8 +105,15 @@ class NodeCredentialService
                 $this->reject(409, 'snapshot_expired');
             }
             $entries = $this->eligible($this->node($nodeId))->get();
-            if ($count !== $entries->count() || !hash_equals($digest, $this->digest($entries->all()))) {
+            if ($count !== $entries->count()) {
                 $this->reject(409, 'snapshot_changed');
+            }
+            $policy = null;
+            if (!hash_equals($digest, $this->digest($entries->all()))) {
+                $policy = app(DeviceTrustPolicyService::class)->nodePolicy();
+                if ($policy === null || !hash_equals($digest, $this->digest($entries->all(), $policy))) {
+                    $this->reject(409, 'snapshot_changed');
+                }
             }
             if ($state->applied_revision === $revision) {
                 return ['revision' => $revision, 'lease_until' => (int)$state->lease_until];
@@ -124,6 +138,7 @@ class NodeCredentialService
             if ($open->isNotEmpty()) {
                 DB::table(self::GRANTS)->whereIn('id', $open->pluck('id'))->update(['lease_until' => $now]);
             }
+            $this->recordRuleLease($nodeId, $policy['rule_version'] ?? null, $now, $until);
             DB::table(self::STATE)->where('node_id', $nodeId)->update([
                 'applied_revision' => $revision, 'lease_until' => $until,
             ]);
@@ -144,10 +159,6 @@ class NodeCredentialService
             ->whereIn('node_id', array_keys($nodes))->orderBy('node_id')->pluck('lease_until', 'node_id');
         $ready = [];
         foreach ($leases as $id => $until) {
-            $config = $nodes[$id];
-            if (empty($config['l0_host']) || empty($config['l0_port'])) {
-                continue;
-            }
             $node = ServerV2node::where('protocol', 'vless')->find($id);
             if ($node && $this->eligible($node)->where('c.id', $credentialId)->where('c.generation', $generation)->exists()) {
                 $node->setAttribute('pilot_lease_until', (int)$until);
@@ -155,6 +166,39 @@ class NodeCredentialService
             }
         }
         return $ready;
+    }
+
+    private function recordRuleLease(int $nodeId, ?int $version, int $now, int $until): void
+    {
+        if ($version === null && !Schema::hasTable(self::RULE_GRANTS)) {
+            return; // Original v1 pilot schema.
+        }
+        // The node-state row is already locked. A gap in coverage must stay visible
+        // for delayed reports, even when the same rule version is reloaded.
+        $leases = DB::table(self::RULE_GRANTS)->where('node_id', $nodeId);
+        $other = (clone $leases)->where('lease_until', '>', $now);
+        if ($version !== null) {
+            $other->where('rule_version', '!=', $version);
+        }
+        $other->update(['lease_until' => $now]);
+        if ($version === null) {
+            return;
+        }
+        $current = (clone $leases)->where('rule_version', $version)->where('lease_until', '>=', $now)
+            ->orderByDesc('id')->first(['id']);
+        if ($current) {
+            DB::table(self::RULE_GRANTS)->where('id', $current->id)->update(['lease_until' => $until]);
+        } else {
+            DB::table(self::RULE_GRANTS)->insert([
+                'node_id' => $nodeId, 'rule_version' => $version, 'applied_at' => $now, 'lease_until' => $until,
+            ]);
+        }
+    }
+
+    public function hasRuleLease(int $nodeId, int $version, int $from, int $to): bool
+    {
+        return DB::table(self::RULE_GRANTS)->where('node_id', $nodeId)->where('rule_version', $version)
+            ->where('applied_at', '<=', $from)->where('lease_until', '>=', $to)->exists();
     }
 
     /** Resolve against the actual historical lease, never the request's idea of account or install. */
@@ -217,10 +261,11 @@ class NodeCredentialService
         });
     }
 
-    private function digest(array $entries): string
+    private function digest(array $entries, ?array $policy = null): string
     {
         // Opaque check of exactly the offered DB rows, including changes to credentials and parent limits.
-        return hash('sha256', json_encode($entries, JSON_THROW_ON_ERROR));
+        $snapshot = $policy === null ? $entries : ['credentials' => $entries, 'observation_policy' => $policy];
+        return hash('sha256', json_encode($snapshot, JSON_THROW_ON_ERROR));
     }
 
     private function leaseSeconds(int $nodeId): int

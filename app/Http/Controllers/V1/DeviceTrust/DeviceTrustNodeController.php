@@ -13,7 +13,8 @@ class DeviceTrustNodeController extends Controller
 {
     public function sync(Request $request, NodeCredentialService $service): JsonResponse
     {
-        return response()->json($service->sync($service->authenticate($request)))
+        return response()->json($service->sync($service->authenticate($request),
+            $request->header('X-Observation-Policy') === '1'))
             ->header('Cache-Control', 'private, no-store');
     }
 

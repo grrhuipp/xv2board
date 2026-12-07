@@ -25,7 +25,8 @@ final class DeviceTrustAppController extends Controller
         return $this->respond($request, function (int $userId) use ($request, $service) {
             return $service->config($userId, $request->input('public_key'),
                 $request->input('challenge_id'), $request->input('signature'),
-                $request->input('legacy_device_id'), $request->input('legacy_signature'));
+                $request->input('legacy_device_id'), $request->input('legacy_signature'),
+                $request->header('X-Device-Trust-Tiers') === '1');
         });
     }
 

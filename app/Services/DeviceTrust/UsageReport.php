@@ -74,7 +74,10 @@ final class UsageReport
 
             // Keep evidence intervals as half-open Unix seconds. Another service, node
             // or protocol may overlap them; a later reader can compute their union.
-            abort_unless(is_array($o['active']) && count($o['active']) >= 1 && count($o['active']) <= 64,
+            // A v2 node can confirm the first response on a small bidirectional stream
+            // without enough evidence to award an active second or reading grace.
+            abort_unless(is_array($o['active']) && ($s['rule_version'] >= 2 || count($o['active']) >= 1)
+                && count($o['active']) <= 64,
                 422, 'invalid_active_intervals');
             $last = $start;
             foreach ($o['active'] as $interval) {

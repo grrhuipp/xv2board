@@ -52,6 +52,11 @@
             </div>
         </section>
         <div x-show="!needsLogin">
+        @if(config('device_trust.enabled'))
+        <section x-show="tab==='upgrade'" class="card">
+            <a class="btn-back" href="/{{$secure_path}}/device-trust-policy">管理安装设备试点评级 →</a>
+        </section>
+        @endif
         <template x-for="k in requests" :key="k">
             <div>
                 <div role="alert" class="notice error" x-show="reads[k]?.error">
