@@ -13,7 +13,7 @@
 - [x] **XV2B、V2Node 与 App：处置。** 首次确认持续异地并发时仅换发有问题的节点密码，保留设备评级；节点加载新代、停止旧连接后，正版 App 通过安装签名领取新代。迟到和重传不能再次触发处理。新一代密码在换发之后又出现独立的持续异地并发，才临时限制该设备到 L0，在后台展示依据及到期时间。已泄露的入口地址仍通过后续换入口保护。其他设备和历史用量分别核对。 已验证两次独立冲突、换代和临时 L0；各 App 平台实测见本轮验收。
 - [ ] **联调与启用。** 两台设备、两个账号、至少两台节点验证真假恢复、跨节点重叠、换网误判、换代、复发及解除；分开记录合成证明、原生硬件证明和真正的系统重装。新功能按白名单独立开启，公开 SUB 维持 L0。生产切换需另行验收。上一轮已实测的安装密钥链路见《Android、Windows 与 XV2B 安装评级验收》。
 
-安卓最新口径见[普通安卓重装恢复](https://github.com/grrhuipp/xv2board/blob/codex/device-trust-136/docs/device-trust-1.3.6/android-ssaid-recovery.md)。独立硬件证明及凭证共享处置的实测结果见[上一轮联合验收](https://github.com/grrhuipp/xv2board/blob/codex/device-trust-136/docs/device-trust-1.3.6/hardware-sharing-acceptance.md)。
+安卓的设备匹配与重装结果见[普通安卓重装恢复](android-ssaid-recovery.md)。Windows 限级到期后的自动恢复、账号退出试点和旧版本兼容的进度见[联合复验](windows-android-acceptance.md)。独立硬件证明与凭证共享处置见[上一轮联合验收](hardware-sharing-acceptance.md)。
 
 ## 一、开发前对齐三方接口
 
