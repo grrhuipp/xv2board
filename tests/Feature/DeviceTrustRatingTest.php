@@ -326,6 +326,8 @@ final class DeviceTrustRatingTest extends TestCase
             'reason' => 'repeated_credential_sharing', 'occurred_at' => $now, 'hold_until' => $now + 60]);
         $read($device)->assertJsonPath('data.tier', 'L0')->assertJsonPath('data.source_restriction.until', $now + 60)
             ->assertJsonPath('data.levels.L1.reasons', ['repeated_credential_sharing'])->assertJsonPath('data.metrics', $metrics);
+        config(['device_trust_sources.enabled' => false]);
+        $read($recovered)->assertJsonPath('data.tier', 'L0')->assertJsonPath('data.source_restriction.until', $now + 60);
         $read($other)->assertJsonPath('data.tier', 'L1')->assertJsonPath('data.source_incidents', [])
             ->assertJsonPath('data.metrics.bytes', 99);
 

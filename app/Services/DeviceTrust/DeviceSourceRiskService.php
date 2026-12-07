@@ -99,7 +99,7 @@ final class DeviceSourceRiskService
 
     public function activeHold(string|array $installId): ?array
     {
-        if (!config('device_trust.enabled') || !config('device_trust_sources.enabled') || !Schema::hasTable(self::INCIDENTS)) {
+        if (!config('device_trust.enabled') || !Schema::hasTable(self::INCIDENTS)) {
             return null;
         }
         $row = DB::table(self::INCIDENTS)->whereIn('install_id', (array)$installId)
