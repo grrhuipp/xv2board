@@ -140,6 +140,18 @@ class DeviceTrustPolicyTest extends TestCase
         self::assertTrue(Schema::hasTable('v2_dt_node_rule_grants'));
     }
 
+    public function test_partially_installed_migration_keeps_node_policy_off(): void
+    {
+        $this->migrate();
+        $settings = $this->service->adminSettings()['settings'];
+        $settings['enabled'] = true;
+        Schema::drop('v2_dt_node_rule_grants');
+        $this->postSnapshot($settings, 0)->assertStatus(503);
+        self::assertNull($this->service->nodePolicy());
+        Schema::drop('v2_dt_policy_rules');
+        self::assertNull($this->service->nodePolicy());
+    }
+
     public function test_ambiguous_rules_unsafe_inputs_and_empty_upgrade_are_rejected_atomically(): void
     {
         $this->migrate();
@@ -186,5 +198,14 @@ class DeviceTrustPolicyTest extends TestCase
         $this->get($url)->assertForbidden();
         config(['device_trust.enabled' => false]);
         $this->get($url)->assertNotFound();
+    }
+
+    public function test_rating_detail_is_exact_install_and_admin_only(): void
+    {
+        $install = str_repeat('f', 64);
+        $url = substr($this->base, 0, -strlen('/policy')) . '/install/' . $install . '/rating';
+        $this->getJson($url, ['authorization' => 'policy-user-test'])->assertForbidden();
+        $this->getJson($url, ['authorization' => 'policy-admin-test'])->assertOk()
+            ->assertJsonPath('data.tier', 'L0')->assertJsonPath('data.install_id', $install);
     }
 }

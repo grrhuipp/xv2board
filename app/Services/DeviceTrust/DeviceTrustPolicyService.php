@@ -33,7 +33,7 @@ class DeviceTrustPolicyService
 
     public function save(array $settings, int $expectedRevision): array
     {
-        if (!Schema::hasTable(self::STATE) || !Schema::hasTable(self::RULES)) {
+        if (!$this->ready()) {
             throw new HttpException(503, '请先安装试点评级数据库迁移');
         }
         $settings = (new DeviceTrustPolicyInput())->normalize($settings);
@@ -112,7 +112,7 @@ class DeviceTrustPolicyService
 
     public function nodePolicy(): ?array
     {
-        if (!Schema::hasTable(self::STATE)) {
+        if (!$this->ready()) {
             return null;
         }
         // A single joined snapshot keeps version, rules, and secret coherent across concurrent admin saves.
@@ -171,6 +171,11 @@ class DeviceTrustPolicyService
             'revision' => $row ? (int)$row->revision : 0,
             'rule_version' => $row ? (int)$row->rule_version : 1,
         ];
+    }
+
+    private function ready(): bool
+    {
+        return Schema::hasTable(self::STATE) && Schema::hasTable(self::RULES) && Schema::hasTable('v2_dt_node_rule_grants');
     }
 
     private function classification(array $settings): array

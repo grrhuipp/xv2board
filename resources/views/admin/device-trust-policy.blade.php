@@ -6,10 +6,11 @@
     <link href="/assets/admin/smart-route.css?v={{filemtime(public_path('assets/admin/smart-route.css'))}}" rel="stylesheet">
     <script defer src="/assets/admin/alpine-3.14.3.min.js"></script>
     <style>
-        [x-cloak]{display:none!important}body{background:#f6f8fb;color:#192a45}.policy{max-width:68rem;margin:auto;padding:1.25rem;font:15px/1.6 system-ui,sans-serif}
+        [x-cloak]{display:none!important}body{margin:0;background:#f6f8fb;color:#192a45}.policy{box-sizing:border-box;max-width:68rem;margin:auto;padding:1.25rem;font:15px/1.6 system-ui,sans-serif}
         .policy h1{font-size:1.8rem}.policy h2{font-size:1.15rem;margin:0 0 .6rem}.policy .card{margin:1rem 0}
-        .policy .row{display:flex;flex-wrap:wrap;gap:.75rem;align-items:end}.policy label{display:grid;gap:.25rem}.policy label.check{display:flex;align-items:center}
+        .policy .row{display:flex;flex-wrap:wrap;gap:.75rem;align-items:end}.policy label{display:grid;grid-template-columns:minmax(0,1fr);gap:.25rem}.policy label.check{display:flex;align-items:center}
         .policy input:not([type=checkbox]),.policy select,.policy textarea{border:1px solid #94a3b8;border-radius:.4rem;padding:.4rem;color:inherit;background:white;max-width:100%}
+        .policy fieldset,.policy label{min-width:0;max-width:100%}.policy input,.policy select,.policy textarea{box-sizing:border-box}
         .policy input[type=number]{width:9rem}.policy .scroll{overflow-x:auto}.policy th,.policy td{text-align:left;padding:.35rem}
         .policy .item{border-top:1px solid #dbe3ed;padding:.75rem 0}.policy .message{white-space:pre-wrap}.policy button:disabled{opacity:.55}
         .policy pre{white-space:pre-wrap;overflow-wrap:anywhere}
@@ -50,6 +51,7 @@
         <section class="card">
             <h2>服务分组与灰名单</h2>
             <p>同组域名和 IP 按一个服务统计。域名匹配其子域，多个规则命中时取最长匹配。权重填 0 即加入零计分灰名单。</p>
+            <p>域名和 IP 可以换行或用逗号分隔。国际化域名请填 Punycode，例如 xn--bcher-kva.example。</p>
             <template x-for="(group, i) in settings.groups" :key="i"><div class="item">
                 <div class="row">
                     <label>名称<input required maxlength="100" x-model="group.name" placeholder="YouTube"></label>
@@ -66,9 +68,9 @@
         </section>
         <section class="card">
             <h2>试点入口</h2>
-            <p>每行选择一个试点节点和一个等级。L0 未指定时使用该节点已配置的 L0 测试地址。跨等级的主机和端口需分开；域名别名、共用源站及旧订阅已公开的地址，请在部署时一并核对。</p>
+            <p>每行选择一个试点节点和一个等级。L0 未指定时使用该节点已配置的 L0 测试地址。跨等级的主机和端口需分开。域名别名、共用源站及旧订阅已公开的地址，请在部署时一并核对。</p>
             <template x-for="(entry, i) in settings.entries" :key="i"><div class="item row">
-                <label>等级<select x-model="entry.tier"><template x-for="tier in ['L0', ...tiers]"><option x-text="tier"></option></template></select></label>
+                <label>等级<select x-model="entry.tier"><option>L0</option><option>L1</option><option>L2</option><option>L3</option></select></label>
                 <label>节点 ID<input type="number" required min="1" x-model.number="entry.node_id"></label>
                 <label>公开入口域名或 IP<input required x-model="entry.host"></label>
                 <label>端口<input type="number" required min="1" max="65535" x-model.number="entry.port"></label>
@@ -87,7 +89,7 @@
     <section class="card" x-show="settings" x-cloak>
         <h2>查看安装评级</h2>
         <form class="row" @submit.prevent="lookup()">
-            <label>安装指纹<input required pattern="[a-f0-9]{64}" maxlength="64" x-model="install" style="width:28rem"></label>
+            <label style="width:28rem">安装指纹<input required pattern="[a-f0-9]{64}" maxlength="64" x-model="install" :disabled="checking" @input="rating=null; ratingStatus=''"></label>
             <button class="btn-back" :disabled="checking">查看评级</button>
         </form>
         <p role="status" x-text="ratingStatus"></p>
@@ -97,7 +99,15 @@
             <template x-for="tier in tiers" :key="tier"><p>
                 <strong x-text="tier"></strong>
                 <span x-text="explain(rating,tier)"></span>
+                <small x-show="rating.legacy_days?.[tier]" x-text="'（含已验证旧记录 '+(rating.legacy_days?.[tier]||0)+' 天）'"></small>
             </p></template>
+            <h3>人工限级</h3>
+            <p x-text="rating.manual_restriction ? '已限制为 L0。原因：'+rating.manual_restriction.reason+'。'+(rating.manual_restriction.until ? '到期时间 '+new Date(rating.manual_restriction.until*1000).toLocaleString() : '长期有效。') : '当前无试点人工限级。'"></p>
+            <form @submit.prevent="changeRestriction()" class="row">
+                <label>操作原因<input required maxlength="300" x-model="reason"></label>
+                <label x-show="!rating.manual_restriction">到期时间（可选，本地时间）<input type="datetime-local" x-model="until"></label>
+                <button class="btn-back" type="submit" :disabled="checking || !reason.trim()" x-text="rating.manual_restriction ? '解除人工限级' : '限制到 L0'"></button>
+            </form>
         </div></template>
     </section>
 </main>
@@ -105,13 +115,14 @@
 function deviceTrustPolicy() {
     return {
         securePath: @json($secure_path), settings:null, revision:0, ruleVersion:1, status:'正在读取…',
-        busy:false, tiers:['L1','L2','L3'], install:'', checking:false, rating:null, ratingStatus:'',
+        busy:false, tiers:['L1','L2','L3'], install:'', checking:false, rating:null, ratingStatus:'', reason:'', until:'',
         columns:[{key:'days',name:'使用日',max:366},{key:'services',name:'服务数',max:1000000},
             {key:'bytes',name:'流量字节',max:9007199254740991},{key:'active_seconds',name:'活跃秒数',max:31622400}],
-        lines(text) { return text.split(/\r?\n/).map(s=>s.trim()).filter(Boolean); },
+        lines(text) { return text.split(/[\r\n,，]+/).map(s=>s.trim()).filter(Boolean); },
         explain(rating, tier) {
             const level=rating.levels[tier];
             if(!rating.enabled) return '试点评级已关闭';
+            if(level.reasons.includes('manual_device_restriction')) return '该安装已被人工限制到 L0';
             if(!level.enabled) return '该等级已关闭';
             if(level.eligible) return '已符合条件';
             const missing=this.columns.filter(c=>level.shortfall[c.key]>0)
@@ -150,9 +161,26 @@ function deviceTrustPolicy() {
             finally { this.busy=false; }
         },
         async lookup() {
-            this.checking=true; this.rating=null; this.ratingStatus='';
+            this.checking=true; this.rating=null; this.ratingStatus=''; this.reason=''; this.until='';
             try { this.rating=await this.api('install/'+this.install+'/rating'); }
             catch(e){ this.ratingStatus=e.message; }
+            finally { this.checking=false; }
+        },
+        async changeRestriction() {
+            if(!this.rating || this.checking || !this.reason.trim()) return;
+            const id=this.rating.install_id;
+            if(id!==this.install) return;
+            const restrict=!this.rating.manual_restriction;
+            const until=restrict && this.until ? Math.floor(new Date(this.until).valueOf()/1000) : null;
+            if(until!==null && !(until>Date.now()/1000)) { this.ratingStatus='请选择未来的到期时间。'; return; }
+            if(!window.confirm('确认'+(restrict?'将该安装限制到 L0':'解除该安装的人工限级')+'？')) return;
+            this.checking=true;
+            try {
+                await this.api('install/restriction',{install_id:id,restricted:restrict,reason:this.reason.trim(),until,revision:this.rating.restriction_revision});
+                this.rating=null; this.reason=''; this.until='';
+                this.rating=await this.api('install/'+id+'/rating');
+                this.ratingStatus=restrict?'已限制到 L0。':'已解除人工限级。';
+            } catch(e){ this.ratingStatus=e.message; }
             finally { this.checking=false; }
         }
     };
