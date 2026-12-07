@@ -13,6 +13,7 @@ use Symfony\Component\HttpKernel\Exception\HttpException;
 
 final class DeviceHardwareIdentityService
 {
+    private const ANDROID_SSAID_PROVIDER = 'android_ssaid_v1';
     private const DEVICES = 'v2_dt_hw_devices';
     private const KEYS = 'v2_dt_hw_keys';
     private const SEATS = 'v2_dt_hw_seats';
@@ -46,8 +47,12 @@ final class DeviceHardwareIdentityService
     public function bind(int $account, array $input): array
     {
         $this->enabled($account);
-        $this->fields($input, ['public_key','provider','challenge_id','subject','attestor_signature','signature']);
-        [$site, $secret, $attestor] = $this->settings($input['provider']);
+        [$site, $secret, $attestor] = $this->settings($input['provider'] ?? null);
+        $required = ['public_key', 'provider', 'challenge_id', 'subject', 'signature'];
+        if ($attestor !== null) {
+            $required[] = 'attestor_signature';
+        }
+        $this->fields($input, $required);
         $key = $this->decode($input['public_key'], 32);
         $install = hash('sha256', $key);
         foreach (['challenge_id', 'subject'] as $name) {
@@ -55,7 +60,7 @@ final class DeviceHardwareIdentityService
                 throw new HttpException(422, 'invalid_hardware_proof');
             }
         }
-        $attestation = $this->decode($input['attestor_signature'], 64);
+        $attestation = $attestor === null ? null : $this->decode($input['attestor_signature'], 64);
         $signature = $this->decode($input['signature'], 64);
         return DB::transaction(function () use ($account, $site, $secret, $attestor, $install, $key, $input, $attestation, $signature) {
             $this->lockAccount($account);
@@ -68,11 +73,13 @@ final class DeviceHardwareIdentityService
             }
             $signed = $this->message($site, $request->provider, $account, $install, $request->nonce, (int)$request->expires_at)
                 . "\n" . $input['subject'];
-            if (!sodium_crypto_sign_verify_detached($attestation, $signed, $attestor)
-                || !sodium_crypto_sign_verify_detached($signature, $signed, $key)) {
+            if (!sodium_crypto_sign_verify_detached($signature, $signed, $key)
+                || ($attestor !== null && !sodium_crypto_sign_verify_detached($attestation, $signed, $attestor))) {
                 throw new HttpException(403, 'invalid_hardware_proof');
             }
-            $device = 'DVE_' . hash_hmac('sha256', implode("\n", ['XV2B-DVE-ID-V1', $site, $request->provider, $input['subject']]), $secret);
+            // A client-reported Android ID must never select an independently attested identity.
+            $domain = $attestor === null ? 'XV2B-DVE-ANDROID-SSAID-V1' : 'XV2B-DVE-ID-V1';
+            $device = 'DVE_' . hash_hmac('sha256', implode("\n", [$domain, $site, $request->provider, $input['subject']]), $secret);
             $holder = self::lockKey($install, true);
             if ($holder->device_id !== null && $holder->device_id !== $device) {
                 throw new HttpException(409, 'install_already_associated');
@@ -92,7 +99,7 @@ final class DeviceHardwareIdentityService
             if ($replacing) {
                 $this->assertUnusedInstall($install);
             }
-            $this->authorizeSeat($account, $owner, $install, $row->current_install_id);
+            $this->authorizeSeat($account, $owner, $install, $row->current_install_id, $attestor === null ? $device : null);
             // A cutover consumes the authority of all tickets already issued for this identity.
             // A genuinely later recovery must obtain a fresh challenge after this transition.
             if ($created || $replacing) {
@@ -161,7 +168,7 @@ final class DeviceHardwareIdentityService
         return DB::table(self::KEYS)->where('install_id', $install)->lockForUpdate()->first();
     }
 
-    private function authorizeSeat(int $userId, string $owner, string $install, string $previous): void
+    private function authorizeSeat(int $userId, string $owner, string $install, string $previous, ?string $androidDevice): void
     {
         $credential = DB::table('v2_dt_credentials')->where('user_id', $userId)->where('install_id', $owner)->lockForUpdate()->first();
         if ($credential && $credential->revoked_at !== null) {
@@ -170,12 +177,21 @@ final class DeviceHardwareIdentityService
         if ($credential && LegacyMigrationService::validId($credential->binding_device_id)) {
             app(LegacyMigrationService::class)->lockAnchor($userId, $credential->binding_device_id);
         }
-        $ids = $credential ? [$credential->binding_device_id] : [$owner, $previous, $install];
-        $rows = DB::table('v2_user_devices')->where('user_id', $userId)->whereIn('device_id', $ids)
-            ->lockForUpdate()->get(['id','device_id','status'])->filter(static fn($s) => in_array($s->device_id, $ids, true));
-        // Only an attested first enrollment can proceed to ordinary quota admission.
-        // A former seat, revoked credential or attempt to replace another holder stays denied.
-        if ($rows->isEmpty() && !$credential && $install === $previous
+        $seats = DB::table('v2_user_devices')->where('user_id', $userId);
+        if (!$credential && $androidDevice !== null) {
+            // A reinstall can coincide with the first login to another account. Check all
+            // earlier installation keys here, including seats explicitly disabled by that account.
+            $priorInstalls = DB::table(self::KEYS)->where('device_id', $androidDevice)->select(DeviceIdentitySql::column('install_id'));
+            $seats->where(function ($q) use ($install, $priorInstalls) {
+                $q->whereRaw('device_id = ' . DeviceIdentitySql::parameter(), [$install])->orWhereIn('device_id', $priorInstalls);
+            });
+            $rows = $seats->lockForUpdate()->get(['id','device_id','status']);
+        } else {
+            $ids = $credential ? [$credential->binding_device_id] : [$owner, $previous, $install];
+            $rows = $seats->whereIn('device_id', $ids)->lockForUpdate()->get(['id','device_id','status'])
+                ->filter(static fn($s) => in_array($s->device_id, $ids, true));
+        }
+        if ($rows->isEmpty() && !$credential && ($install === $previous || $androidDevice !== null)
             && !DB::table(self::SEATS)->where('user_id', $userId)->where('owner_install_id', $owner)->exists()) {
             $limit = (int)User::whereKey($userId)->value('device_limit');
             if ($limit <= 0 || UserDevice::getActiveDeviceCount($userId) < $limit) {
@@ -260,15 +276,21 @@ final class DeviceHardwareIdentityService
     {
         $site = config('device_trust_hardware.site_id');
         $providers = (array)config('device_trust_hardware.providers');
-        if (!is_string($provider) || !preg_match('/^[a-z0-9][a-z0-9._-]{0,63}$/D', $provider)
-            || !is_string($providers[$provider] ?? null)) {
+        if (!is_string($provider) || !preg_match('/^[a-z0-9][a-z0-9._-]{0,63}$/D', $provider)) {
+            throw new HttpException(422, 'hardware_provider_unavailable');
+        }
+        // An explicitly configured attestor retains its signing requirement even if its
+        // name happens to match the new Android provider.
+        $androidRecovery = $provider === self::ANDROID_SSAID_PROVIDER && !array_key_exists($provider, $providers)
+            && config('device_trust_hardware.android_ssaid_recovery') === true;
+        if (!$androidRecovery && !is_string($providers[$provider] ?? null)) {
             throw new HttpException(422, 'hardware_provider_unavailable');
         }
         if (!is_string($site) || !preg_match('/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/D', $site)) {
             throw new HttpException(503, 'hardware_configuration_unavailable');
         }
         $secret = $this->decode(config('device_trust_hardware.id_key'), 32, 503);
-        $attestor = $this->decode($providers[$provider], 32, 503);
+        $attestor = $androidRecovery ? null : $this->decode($providers[$provider], 32, 503);
         return [$site, $secret, $attestor];
     }
 
