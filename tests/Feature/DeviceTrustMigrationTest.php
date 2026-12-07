@@ -4,8 +4,10 @@ namespace Tests\Feature;
 
 use App\Models\UserDevice;
 use App\Services\AppClient\AppClientSettings;
+use App\Services\DeviceTrust\DeviceTrustPolicyService;
 use App\Services\DeviceTrust\LegacyMigrationService;
 use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Tests\TestCase;
@@ -113,7 +115,8 @@ final class DeviceTrustMigrationTest extends TestCase
         $this->send('challenge', ['public_key'=>$this->pub])->assertOk();
     }
 
-    public function testHistoricalDaysNeedTheOriginalFrozenSeatAndExpireNaturally(): void
+    /** Freeze two eligible days against the original full legacy seat. */
+    private function freezeHistoricalSessions(): array
     {
         require_once database_path('migrations/2026_12_07_000004_create_device_trust_legacy_days.php');
         (new \CreateDeviceTrustLegacyDays())->up();
@@ -127,7 +130,7 @@ final class DeviceTrustMigrationTest extends TestCase
             $t->string('device_id');
             $t->string('session_type');
         });
-        $now = \Illuminate\Support\Carbon::now(config('app.timezone'));
+        $now = Carbon::now(config('app.timezone'));
         $day1 = $now->copy()->subDays(3)->startOfDay();
         $day2 = $day1->copy()->addDay();
         $base = ['user_id'=>101, 'device_id'=>self::SLOT, 'session_type'=>'stable_use_session',
@@ -150,6 +153,12 @@ final class DeviceTrustMigrationTest extends TestCase
         $session($day1->copy()->subDay());
         app(LegacyMigrationService::class)->freeze(101);
         self::assertSame(2, DB::table('v2_dt_legacy_days')->count());
+        return [$now, $day1, $day2];
+    }
+
+    public function testHistoricalDaysNeedTheOriginalFrozenSeatAndExpireNaturally(): void
+    {
+        [$now, $day1, $day2] = $this->freezeHistoricalSessions();
         $install = hash('sha256',base64_decode($this->pub));
         $read = fn($from) => app(\App\Services\DeviceTrust\LegacyEvidenceService::class)
             ->creditedDays($install, $from, $now->timestamp);
@@ -163,6 +172,91 @@ final class DeviceTrustMigrationTest extends TestCase
         self::assertSame(['L1'=>[$day2->toDateString()=>true],'L2'=>[],'L3'=>[]], $read(0));
         \App\Models\UserDevice::unbindDevice(101, self::SLOT);
         self::assertEmpty($read(0)['L1']);
+    }
+
+    private function bindAndroid(string $secret)
+    {
+        $key = ['provider' => 'android_ssaid_v1', 'public_key' => $this->pub($secret)];
+        $challenge = $this->send('hardware/challenge', $key)->assertOk()->json('data');
+        $subject = hash('sha256', 'synthetic legacy phone');
+        return $this->send('hardware/bind', $key + ['subject' => $subject, 'challenge_id' => $challenge['challenge_id'],
+            'signature' => base64_encode(sodium_crypto_sign_detached($challenge['message'] . "\n" . $subject, $secret))]);
+    }
+
+    private function signedTierConfig(string $secret)
+    {
+        $key = ['public_key' => $this->pub($secret)];
+        $challenge = $this->send('challenge', $key)->assertOk()->json('data');
+        return $this->postJson($this->base . 'config', $key + ['challenge_id' => $challenge['challenge_id'],
+            'signature' => base64_encode(sodium_crypto_sign_detached($challenge['message'], $secret))],
+            ['Authorization' => 'token-101', 'X-Device-Trust-Tiers' => '1']);
+    }
+
+    public function testAndroidReinstallReusesFullMigratedLegacySeatAndItsQualifyingHistory(): void
+    {
+        Carbon::setTestNow(Carbon::parse('2026-12-08 12:00:00', config('app.timezone')));
+        $this->beforeApplicationDestroyed(static fn() => Carbon::setTestNow());
+        [$now] = $this->freezeHistoricalSessions();
+        require_once database_path('migrations/2026_12_07_000003_create_device_trust_policies.php');
+        require_once database_path('migrations/2026_12_07_000006_create_device_trust_hardware.php');
+        (new \CreateDeviceTrustPolicies())->up();
+        (new \CreateDeviceTrustHardware())->up();
+        $nodeToken = bin2hex(random_bytes(32));
+        config(['device_trust_hardware.enabled' => true, 'device_trust_hardware.android_ssaid_recovery' => true,
+            'device_trust_hardware.site_id' => 'legacy-android-test', 'device_trust_hardware.id_key' => base64_encode(random_bytes(32)),
+            'device_trust.legacy_history_days' => 10, 'device_trust.legacy_history_ceiling' => 3, 'cache.default' => 'array',
+            'device_trust.nodes' => [5 => ['token' => $nodeToken, 'l0_host' => '127.0.0.1', 'l0_port' => 10809]]]);
+        Schema::create('v2_server_v2node', function (Blueprint $t) {
+            $t->integer('id')->primary(); $t->string('group_id'); $t->string('protocol');
+            $t->string('network'); $t->integer('tls'); $t->integer('rate');
+        });
+        DB::table('v2_server_v2node')->insert(['id' => 5, 'group_id' => '[2]', 'protocol' => 'vless',
+            'network' => 'tcp', 'tls' => 0, 'rate' => 1]);
+        $policy = app(DeviceTrustPolicyService::class);
+        $settings = $policy->adminSettings()['settings'];
+        $settings['enabled'] = true;
+        $settings['tiers']['L2'] = ['enabled' => true, 'days' => 3, 'services' => 1, 'bytes' => 1, 'active_seconds' => 0];
+        $settings['entries'][] = ['node_id' => 5, 'tier' => 'L2', 'host' => '127.0.0.1', 'port' => 25002, 'sni' => null];
+        $policy->save($settings, 0);
+
+        $node = fn(string $path, array $body) => $this->postJson('/api/v1/device-trust/node/' . $path, $body,
+            ['Authorization' => 'Bearer ' . $nodeToken, 'X-Node-Id' => '5', 'X-Observation-Policy' => '1']);
+        $ack = function () use ($node) {
+            $snapshot = $node('sync', [])->assertOk()->json();
+            self::assertCount(1, $snapshot['credentials']);
+            $node('ack', ['revision' => $snapshot['revision'], 'digest' => $snapshot['digest'], 'loaded_count' => 1])->assertOk();
+        };
+        $oldSeat = DB::table('v2_user_devices')->where('device_id', self::SLOT)->value('id');
+        $this->bindAndroid($this->new)->assertForbidden()->assertJsonPath('code', 'hardware_seat_unavailable');
+        self::assertSame(0, DB::table('v2_dt_hw_devices')->count());
+        $this->send('config', $this->proof($this->new, $this->old))->assertStatus(202);
+        $device = $this->bindAndroid($this->new)->assertOk()->assertJsonPath('data.state', 'registered')->json('data.device_id');
+        $ack();
+        $credential = $this->signedTierConfig($this->new)->assertOk()->assertJsonPath('data.tier', 'L0')->json('data.credential_id');
+        Carbon::setTestNow($now->copy()->addSeconds(3));
+        $sample = ['sample_id' => 'ab000000-0000-4000-8000-000000000001', 'credential_id' => $credential,
+            'generation' => 1, 'protocol' => 'vless', 'rule_version' => 2, 'started_at' => $now->timestamp,
+            'ended_at' => $now->timestamp + 1, 'bytes_up' => 0, 'bytes_down' => 32,
+            'observations' => [['service_id' => hash('sha256', 'synthetic service'), 'bytes_up' => 0, 'bytes_down' => 32, 'active' => []]]];
+        $node('usage', ['schema_version' => 1, 'batch_id' => 'ab000000-0000-4000-8000-000000000002',
+            'records' => [$sample]])->assertOk()->assertJsonPath('records_inserted', 1);
+        $this->signedTierConfig($this->new)->assertOk()->assertJsonPath('data.tier', 'L2')->assertJsonPath('data.proxies.0.port', 25002);
+
+        $reinstalled = sodium_crypto_sign_secretkey(sodium_crypto_sign_keypair());
+        $this->bindAndroid($reinstalled)->assertOk()->assertJsonPath('data.state', 'recovered')->assertJsonPath('data.device_id', $device);
+        $this->send('challenge', ['public_key' => $this->pub])->assertForbidden()->assertJsonPath('code', 'hardware_holder_superseded');
+        $this->signedTierConfig($reinstalled)->assertStatus(202);
+        $ack();
+        $this->signedTierConfig($reinstalled)->assertOk()->assertJsonPath('data.credential_id', $credential)
+            ->assertJsonPath('data.tier', 'L2')->assertJsonPath('data.proxies.0.port', 25002)->assertJsonPath('data.generation', 2);
+        self::assertSame([self::SLOT], DB::table('v2_dt_credentials')->pluck('binding_device_id')->all());
+        self::assertSame([$oldSeat], DB::table('v2_user_devices')->where('status', 1)->pluck('id')->all());
+
+        UserDevice::unbindDevice(101, self::SLOT);
+        $this->send('challenge', ['public_key' => $this->pub($reinstalled)])->assertForbidden();
+        $anotherInstall = sodium_crypto_sign_secretkey(sodium_crypto_sign_keypair());
+        $this->bindAndroid($anotherInstall)->assertForbidden();
+        self::assertSame(0, DB::table('v2_user_devices')->where('status', 1)->count());
     }
 
     public function testOnlyFrozenCanonicalDeviceAndPreviousKeyCanAuthorizeTransfer(): void
