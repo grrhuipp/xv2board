@@ -28,7 +28,7 @@ final class InstallRatingService
         return DB::transaction(function () use ($installId) {
             $current = $this->policies->current();
             $now = CarbonImmutable::instance(now(config('app.timezone')));
-            $first = $now->startOfDay()->subDays($current['window_days'] - 1);
+            $first = $now->subDays($current['window_days'] - 1)->startOfDay();
             $metrics = ['days' => 0, 'services' => 0, 'bytes' => 0, 'active_seconds' => 0];
             $hasEffectiveUsage = false;
             $days = [];
@@ -122,11 +122,57 @@ final class InstallRatingService
         $services = [];
         $days = [];
         $bytes = $fraction = $timeUnits = 0;
-        $dayEnd = 0;
-        $events = [];
         $hasEffectiveUsage = false;
+        $cache = new ClosedDayEvidenceCache($installId);
+        $today = $now->startOfDay();
+        $closed = [];
+        for ($day = $first; $day->lt($today); $day = $day->addDay()->startOfDay()) {
+            $closed[] = $day;
+        }
+        // Keep cached payloads and SQL bind counts bounded even for a 366-day window.
+        $chunks = array_chunk($closed, 24);
+        $chunks[] = [$today];
+        foreach ($chunks as $chunk) {
+            $plans = $chunk[0]->eq($today) ? [] : $cache->read($installId, $chunk);
+            foreach ($chunk as $day) {
+                $plan = $plans[$day->timestamp] ?? null;
+                if ($plan && !$plan['samples']) {
+                    continue;
+                }
+                $evidence = $plan['evidence'] ?? null;
+                if ($evidence === null) {
+                    $end = min($day->addDay()->startOfDay()->timestamp, $now->timestamp);
+                    $evidence = $this->measureDay($installId, $day->timestamp, $end, $versions);
+                    if ($plan) {
+                        $cache->storeAfterCommit($plan, $evidence);
+                    }
+                }
+                if ($evidence['used']) {
+                    $days[$day->toDateString()] = true;
+                }
+                $hasEffectiveUsage = $hasEffectiveUsage || $evidence['effective'];
+                foreach ($evidence['services'] as $id) {
+                    $services[$id] = true;
+                }
+                $fraction += $evidence['fraction'];
+                $bytes += min(PHP_INT_MAX - $bytes, $evidence['bytes']);
+                $bytes += min(PHP_INT_MAX - $bytes, intdiv($fraction, 100));
+                $fraction %= 100;
+                $timeUnits += $evidence['time_units'];
+            }
+        }
+        return [['days' => count($days), 'services' => count($services), 'bytes' => $bytes,
+            'active_seconds' => intdiv($timeUnits, 100)], $hasEffectiveUsage, $days];
+    }
 
-        foreach ($this->samples($installId, $first->timestamp, $now->timestamp) as $sample) {
+    private function measureDay(string $installId, int $startOfDay, int $end, array &$versions): array
+    {
+        $services = $events = [];
+        $bytes = $fraction = $samples = $maxId = 0;
+        $used = $effective = false;
+        foreach ($this->samples($installId, $startOfDay, $end) as $sample) {
+            ++$samples;
+            $maxId = max($maxId, (int)$sample->id);
             $version = (int)$sample->rule_version;
             if (!array_key_exists($version, $versions)) {
                 $versions[$version] = $this->policies->version($version);
@@ -142,16 +188,10 @@ final class InstallRatingService
                 continue;
             }
 
-            if ($start >= $dayEnd) {
-                $timeUnits += $this->dailyTime($events, $versions);
-                $events = [];
-                $day = CarbonImmutable::createFromTimestamp($start, $now->getTimezone())->startOfDay();
-                $dayEnd = $day->addDay()->timestamp;
-                $days[$day->toDateString()] = true;
-            }
+            $used = true;
             // Each version covers a disjoint time range. Do not extend a reading grace
             // beyond that range, this site's local midnight or the evaluation time.
-            $limit = min($now->timestamp, $dayEnd, $policy['effective_until'] ?? PHP_INT_MAX);
+            $limit = min($end, $policy['effective_until'] ?? PHP_INT_MAX);
             foreach ($observations as $item) {
                 $service = $item['service_id'];
                 $weight = $service === null ? 100 : ($policy['weight_percent_by_service'][$service] ?? 100);
@@ -159,7 +199,7 @@ final class InstallRatingService
                     continue;
                 }
 
-                $hasEffectiveUsage = true;
+                $effective = true;
                 if ($service !== null) {
                     $services[$service] = true;
                 }
@@ -176,9 +216,9 @@ final class InstallRatingService
                 }
             }
         }
-        $timeUnits += $this->dailyTime($events, $versions);
-        return [['days' => count($days), 'services' => count($services), 'bytes' => $bytes,
-            'active_seconds' => intdiv($timeUnits, 100)], $hasEffectiveUsage, $days];
+        return ['used' => $used, 'effective' => $effective, 'services' => array_keys($services),
+            'bytes' => $bytes, 'fraction' => $fraction, 'time_units' => $this->dailyTime($events, $versions),
+            'samples' => $samples, 'max_id' => $maxId];
     }
 
     /** Weighted union in hundredths of a second. Concurrent services count at the highest active weight. */
@@ -214,7 +254,7 @@ final class InstallRatingService
         $lastId = 0;
         do {
             $rows = DB::table('v2_dt_usage_records')->where('install_id', $installId)
-                ->whereBetween('started_at', [$lastStart, $now])->where('ended_at', '<=', $now)
+                ->whereBetween('started_at', [$lastStart, $now - 1])->where('ended_at', '<=', $now)
                 ->where(function ($query) use ($lastStart, $lastId) {
                     $query->where('started_at', '>', $lastStart)->orWhere('id', '>', $lastId);
                 })

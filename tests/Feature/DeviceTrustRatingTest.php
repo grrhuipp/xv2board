@@ -6,9 +6,11 @@ use App\Services\DeviceTrust\DeviceTrustPolicyService;
 use App\Services\DeviceTrust\InstallRatingService;
 use App\Services\DeviceTrust\InstallRestrictionService;
 use App\Services\DeviceTrust\LegacyEvidenceService;
+use Illuminate\Cache\Events\KeyWritten;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Event;
 use Mockery;
 use Tests\TestCase;
 
@@ -25,7 +27,8 @@ final class DeviceTrustRatingTest extends TestCase
         parent::setUp();
         config(['database.default' => 'rating_test',
             'database.connections.rating_test' => ['driver' => 'sqlite', 'database' => ':memory:', 'prefix' => ''],
-            'app.timezone' => 'Asia/Shanghai']);
+            'app.timezone' => 'Asia/Shanghai', 'cache.default' => 'array',
+            'app.key' => 'base64:' . base64_encode(random_bytes(32))]);
         Carbon::setTestNow(Carbon::parse('2026-12-07 12:00:00', 'Asia/Shanghai'));
         require_once database_path('migrations/2026_12_07_000001_create_device_trust_pilot.php');
         (new \CreateDeviceTrustPilot())->up();
@@ -262,7 +265,13 @@ final class DeviceTrustRatingTest extends TestCase
         self::assertSame([1, 2], DB::table('v2_dt_restriction_events')->orderBy('revision')->pluck('revision')->all());
     }
 
-    public function test_historical_weights_grace_and_daily_allowance_at_rule_change(): void
+    public static function historicalDailyAllowances(): array
+    {
+        return [[6, 14], [12, 24]];
+    }
+
+    /** @dataProvider historicalDailyAllowances */
+    public function test_historical_weights_grace_and_daily_allowance_at_rule_change(int $dailyCap, int $expectedTime): void
     {
         $t = $this->timestamp('2026-11-03 12:00:00');
         $id = hash('sha256', 'service that was reweighted');
@@ -271,7 +280,7 @@ final class DeviceTrustRatingTest extends TestCase
         $this->versions[2]['weight_percent_by_service'] = [$id => 50];
         $this->versions[2]['reading_grace_seconds'] = 600;
         $this->versions[3] = ['effective_from' => $t, 'effective_until' => null, 'reading_grace_seconds' => 0,
-            'weight_percent_by_service' => [$id => 100], 'daily_active_cap_seconds' => 6] + $this->versions[2];
+            'weight_percent_by_service' => [$id => 100], 'daily_active_cap_seconds' => $dailyCap] + $this->versions[2];
         $this->current['rule_version'] = 3;
         $this->sample($t - 60, $t - 50, [$this->obs($id, 1000, $t - 60, $t - 50)]);
         $this->sample($t, $t + 80, [$this->obs($id, 1000, $t, $t + 80)], 3);
@@ -280,10 +289,8 @@ final class DeviceTrustRatingTest extends TestCase
         $this->sample($t - 2, $t, [$this->obs($id, 99, $t - 2, $t)], 3);
         $next = $t + 86400;
         $this->sample($next, $next + 20, [$this->obs($id, 10, $next, $next + 20)], 3);
-        self::assertSame(['days' => 2, 'services' => 1, 'bytes' => 1510, 'active_seconds' => 14],
+        self::assertSame(['days' => 2, 'services' => 1, 'bytes' => 1510, 'active_seconds' => $expectedTime],
             $this->rating->evaluate($this->install)['metrics']);
-        $this->versions[3]['daily_active_cap_seconds'] = 12;
-        self::assertSame(24, $this->rating->evaluate($this->install)['metrics']['active_seconds']);
     }
 
     public function test_event_time_paging_does_not_skip_samples_sharing_a_timestamp_and_scores_only_elapsed_grace(): void
@@ -298,5 +305,84 @@ final class DeviceTrustRatingTest extends TestCase
         self::assertSame(['days' => 1, 'services' => 1, 'bytes' => 257, 'active_seconds' => 2], $result['metrics']);
         $this->current['enabled'] = false;
         self::assertSame('L0', $this->rating->evaluate($this->install)['tier']);
+    }
+
+    public function test_closed_day_cache_reuses_only_matching_committed_rows_and_rechecks_today_and_rules(): void
+    {
+        $this->current['window_days'] = 4;
+        $this->versions[2]['reading_grace_seconds'] = 10;
+        $old = $this->timestamp('2026-12-06 12:00:00');
+        $oldStart = $this->timestamp('2026-12-06');
+        $recent = $this->timestamp('2026-12-07 11:59:58');
+        $id = hash('sha256', 'site');
+        $this->sample($old, $old + 1, [$this->obs($id, 100, $old, $old + 1)]);
+        DB::table('v2_dt_usage_records')->update(['id' => 3]);
+        $this->sample($recent, $recent + 1, [$this->obs($id, 10, $recent, $recent + 1)]);
+        $rawDates = $published = [];
+        DB::listen(function ($event) use (&$rawDates) {
+            if (strpos($event->sql, '"observations"') !== false && str_starts_with($event->sql, 'select')) {
+                $rawDates[] = $event->bindings[1];
+            }
+        });
+        Event::listen(KeyWritten::class, function ($event) use (&$published) {
+            if (str_starts_with($event->key, 'dt:day:')) {
+                $published[] = $event->key;
+            }
+        });
+        self::assertSame(13, $this->rating->evaluate($this->install)['metrics']['active_seconds']);
+        self::assertContains($oldStart, $rawDates);
+        self::assertCount(1, $published);
+        $rawDates = [];
+        Carbon::setTestNow(Carbon::createFromTimestamp($recent + 6));
+        $this->current['tiers']['L1']['services'] = 2;
+        $warm = $this->rating->evaluate($this->install);
+        self::assertSame(17, $warm['metrics']['active_seconds']);
+        self::assertSame('L0', $warm['tier']);
+        self::assertNotContains($oldStart, $rawDates);
+
+        // A later commit may expose a previously reserved ID below the visible high watermark (3).
+        $this->sample($old + 1, $old + 2, [$this->obs(hash('sha256', 'second'), 15, $old + 1, $old + 2)]);
+        DB::table('v2_dt_usage_records')->where('started_at', $old + 1)->update(['id' => 2]);
+        $after = $this->rating->evaluate($this->install);
+        self::assertContains($oldStart, $rawDates);
+        self::assertSame('L1', $after['tier']);
+        self::assertSame(['days'=>2, 'services'=>2, 'bytes'=>125, 'active_seconds'=>18], $after['metrics']);
+        self::assertCount(2, $published);
+        Cache::put(end($published), 'invalid cached payload', 60);
+        $rawDates = [];
+        self::assertSame($after, $this->rating->evaluate($this->install));
+        self::assertContains($oldStart, $rawDates);
+        config(['device_trust.daily_cache' => false]);
+        self::assertSame($after, $this->rating->evaluate($this->install));
+        config(['device_trust.daily_cache' => true, 'cache.default' => 'offline-store']);
+        self::assertSame($after, $this->rating->evaluate($this->install));
+        $this->current['window_days'] = 1;
+        self::assertSame(10, $this->rating->evaluate($this->install)['metrics']['bytes']);
+    }
+
+    public function test_rolled_back_evidence_never_warms_a_shared_key_and_fractions_span_cached_days(): void
+    {
+        $this->current['window_days'] = 4;
+        $old = $this->timestamp('2026-12-05 12:00:00');
+        $id = hash('sha256', 'half');
+        $this->versions[2]['weight_percent_by_service'] = [$id => 50];
+        $writes = 0;
+        Event::listen(KeyWritten::class, function ($event) use (&$writes) {
+            if (str_starts_with($event->key, 'dt:day:')) {
+                ++$writes;
+            }
+        });
+        DB::beginTransaction();
+        $this->sample($old, $old + 1, [$this->obs($id, 200, $old, $old + 1)]);
+        self::assertSame(100, $this->rating->evaluate($this->install)['metrics']['bytes']);
+        DB::rollBack();
+        self::assertSame(0, $writes);
+        $this->sample($old, $old + 1, [$this->obs($id, 1, $old, $old + 1)]);
+        $next = $old + 86400;
+        $this->sample($next, $next + 1, [$this->obs($id, 1, $next, $next + 1)]);
+        $expected = ['days' => 2, 'services' => 1, 'bytes' => 1, 'active_seconds' => 1];
+        self::assertSame($expected, $this->rating->evaluate($this->install)['metrics']);
+        self::assertSame($expected, $this->rating->evaluate($this->install)['metrics']);
+        self::assertSame(2, $writes);
     }
 }
