@@ -49,10 +49,11 @@ class DeviceTrustHandshakeTest extends TestCase
             $t->integer('expired_at')->nullable();
         });
         Schema::create('v2_user_devices', function (Blueprint $t) {
+            $t->increments('id');
             $t->integer('user_id');
             $t->string('device_id');
             $t->integer('status');
-            $t->primary(['user_id','device_id']);
+            $t->unique(['user_id','device_id']);
         });
         Schema::create('v2_server_v2node', function (Blueprint $t) {
             $t->integer('id')->primary();
@@ -224,6 +225,102 @@ class DeviceTrustHandshakeTest extends TestCase
         $this->postJson('/' . $adminRoute, $action, $admin)->assertOk()->assertJsonPath('data.revision', 2);
         $tierConfig(42, $first, 'L2', 25002);
         $this->assertSame(0, (int)DB::table('v2_user')->sum('u'));
+        $this->assertSame(0, (int)DB::table('v2_user')->sum('d'));
+    }
+
+    public function test_full_seat_hardware_recovery_keeps_the_source_hold_and_history_across_accounts()
+    {
+        $this->migratePilot();
+        require_once database_path('migrations/2026_12_07_000003_create_device_trust_policies.php');
+        require_once database_path('migrations/2026_12_07_000006_create_device_trust_hardware.php');
+        require_once database_path('migrations/2026_12_07_000007_create_device_trust_source_events.php');
+        (new \CreateDeviceTrustPolicies())->up();
+        (new \CreateDeviceTrustHardware())->up();
+        (new \CreateDeviceTrustSourceEvents())->up();
+        // This key represents an independent test attestor. This test makes no platform hardware claim.
+        $authority = sodium_crypto_sign_keypair();
+        $sign = static fn($pair, $message) => base64_encode(sodium_crypto_sign_detached($message, sodium_crypto_sign_secretkey($pair)));
+        $pub = static fn($pair) => base64_encode(sodium_crypto_sign_publickey($pair));
+        config(['device_trust.enabled' => true, 'device_trust_sources.enabled' => true,
+            'device_trust_sources.min_overlap_seconds' => 2, 'device_trust_sources.hold_seconds' => 60,
+            'device_trust_hardware.enabled' => true, 'device_trust_hardware.site_id' => 'joint-test',
+            'device_trust_hardware.id_key' => base64_encode(random_bytes(32)),
+            'device_trust_hardware.providers' => ['fixture' => $pub($authority)]]);
+        $policy = app(\App\Services\DeviceTrust\DeviceTrustPolicyService::class);
+        $settings = $policy->adminSettings()['settings'];
+        $settings['enabled'] = true;
+        $settings['tiers']['L2'] = ['enabled' => true, 'days' => 1, 'services' => 1, 'bytes' => 1, 'active_seconds' => 0];
+        $settings['entries'][] = ['node_id' => 7, 'tier' => 'L2', 'host' => '127.0.0.1', 'port' => 25002, 'sni' => null];
+        $policy->save($settings, 0);
+        $old = sodium_crypto_sign_keypair();
+        $fresh = sodium_crypto_sign_keypair();
+        $owner = hash('sha256', sodium_crypto_sign_publickey($old));
+        DB::table('v2_user')->update(['device_limit' => 1]);
+        foreach ([41, 42] as $id) {
+            DB::table('v2_user_devices')->insert(['user_id' => $id, 'device_id' => $owner, 'status' => 1]);
+        }
+        $auth = ['Authorization' => 'acct-41'];
+        $base = $this->appPath . '/device-trust/';
+        $bind = function ($pair, $state) use ($pub, $sign, $authority, $base, $auth) {
+            $key = ['provider' => 'fixture', 'public_key' => $pub($pair)];
+            $challenge = $this->postJson($base . 'hardware/challenge', $key, $auth)->assertOk()->json('data');
+            $subject = hash('sha256', 'stable synthetic hardware subject');
+            $signed = $challenge['message'] . "\n" . $subject;
+            return $this->postJson($base . 'hardware/bind', $key + ['challenge_id' => $challenge['challenge_id'],
+                'subject' => $subject, 'signature' => $sign($pair, $signed), 'attestor_signature' => $sign($authority, $signed)], $auth)
+                ->assertOk()->assertJsonPath('data.state', $state)->json('data.device_id');
+        };
+        $device = $bind($old, 'registered');
+        $this->assertMatchesRegularExpression('/^DVE_[0-9a-f]{64}$/D', $device);
+        foreach ([41, 42] as $id) {
+            $this->requestConfig($id, $old, true)->assertStatus(202);
+        }
+        $ack = function () {
+            $snapshot = $this->postJson(self::NODE . 'sync', [], $this->nodeHeaders + ['X-Observation-Policy' => '1'])->assertOk()->json();
+            $this->postJson(self::NODE . 'ack', ['revision' => $snapshot['revision'], 'digest' => $snapshot['digest'],
+                'loaded_count' => count($snapshot['credentials'])], $this->nodeHeaders)->assertOk();
+        };
+        $ack();
+        $credential = $this->requestConfig(41, $old, true)->assertOk()->json('data.credential_id');
+        $setClock = static fn($delta) => Carbon::setTestNow(Carbon::createFromTimestamp(self::AT + $delta));
+        $setClock(3);
+        $usage = ['sample_id' => 'ab000000-0000-4000-8000-000000000001', 'credential_id' => $credential, 'generation' => 1,
+            'protocol' => 'vless', 'rule_version' => 2, 'started_at' => self::AT, 'ended_at' => self::AT + 1,
+            'bytes_up' => 0, 'bytes_down' => 32, 'observations' => [['service_id' => hash('sha256', 'fixture service'),
+                'bytes_up' => 0, 'bytes_down' => 32, 'active' => []]]];
+        $this->postJson(self::NODE . 'usage', ['schema_version' => 1, 'batch_id' => 'ab000000-0000-4000-8000-000000000002',
+            'records' => [$usage]], $this->nodeHeaders)->assertOk()->assertJsonPath('records_inserted', 1);
+        $this->requestConfig(42, $old, true)->assertOk()->assertJsonPath('data.tier', 'L2');
+        $overlap = function (int $gen, int $start) use ($credential) {
+            $rows = [];
+            foreach (['CN-BJ', 'CN-GD'] as $region) {
+                $rows[] = ['sample_id' => (string)\Illuminate\Support\Str::uuid(), 'credential_id' => $credential,
+                    'generation' => $gen, 'started_at' => self::AT + $start, 'ended_at' => self::AT + $start + 2,
+                    'source_tag' => hash('sha256', 'synthetic source ' . $region), 'region' => $region];
+            }
+            $this->postJson(self::NODE . 'source-activity', ['schema_version' => 1, 'records' => $rows], $this->nodeHeaders)
+                ->assertOk()->assertJsonPath('records_inserted', 2);
+        };
+        $overlap(1, 0);
+        $ack();
+        $this->requestConfig(41, $old, true)->assertOk()->assertJsonPath('data.tier', 'L2')->assertJsonPath('data.generation', 2);
+        $setClock(7);
+        $overlap(2, 4);
+        $ack();
+        $this->requestConfig(42, $old, true)->assertOk()->assertJsonPath('data.tier', 'L0');
+        $this->assertSame($device, $bind($fresh, 'recovered'));
+        $this->postJson($base . 'challenge', ['public_key' => $pub($old)], $auth)->assertForbidden();
+        $ack();
+        foreach ([41, 42] as $id) {
+            $this->requestConfig($id, $fresh, true)->assertOk()->assertJsonPath('data.tier', 'L0');
+        }
+        $setClock(68);
+        foreach ([41, 42] as $id) {
+            $this->requestConfig($id, $fresh, true)->assertOk()->assertJsonPath('data.tier', 'L2');
+        }
+        $this->assertSame(2, DB::table('v2_user_devices')->count());
+        $this->assertSame(1, DB::table('v2_dt_usage_records')->where('install_id', $owner)->count());
+        $this->assertSame(2, DB::table('v2_dt_credentials')->where('install_id', $owner)->count());
         $this->assertSame(0, (int)DB::table('v2_user')->sum('d'));
     }
 

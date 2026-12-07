@@ -17,7 +17,7 @@
     </style>
 </head>
 <body>
-<main class="policy" x-data="deviceTrustPolicy()" x-init="load()">
+<main class="policy" x-data="deviceTrustPolicy()" x-init="load(); @if($source_enabled) loadSourceSettings() @endif">
     <a href="/{{$secure_path}}/smart-route#upgrade">← 返回 App 行为评级</a>
     <h1>安装设备试点评级</h1>
     <p>评级依照节点上报的真实使用记录。门槛修改立即用于下一次评估，分组和计分口径修改从新规则生效起使用。</p>
@@ -86,21 +86,42 @@
         </div>
         </fieldset>
     </form></template>
+    @if($source_enabled)
+    <section class="card">
+        <h2>节点凭证共享</h2>
+        <p>同一代密码从两个不同地区持续传输时，首次换发密码。新密码在复查期内再次命中时，该设备暂时只能领取 L0 入口。</p>
+        <button type="button" class="btn-back" :disabled="sourceBusy" @click="loadSourceSettings()">读取共享设置</button>
+        <p role="status" x-text="sourceStatus"></p>
+        <template x-if="sourcePolicy"><form @submit.prevent="saveSourceSettings()"><fieldset class="row" :disabled="sourceBusy" style="border:0;padding:0">
+            <label>连续重叠秒数<input type="number" min="2" max="60" required x-model.number="sourcePolicy.settings.min_overlap_seconds"></label>
+            <label>复查期（秒）<input type="number" min="60" max="2592000" required x-model.number="sourcePolicy.settings.repeat_window_seconds"></label>
+            <label>再次命中限级时长（秒）<input type="number" min="60" max="2592000" required x-model.number="sourcePolicy.settings.hold_seconds"></label>
+            <button type="submit" class="btn-primary">保存共享设置</button>
+        </fieldset></form></template>
+    </section>
+    @endif
     <section class="card" x-show="settings" x-cloak>
         <h2>查看安装评级</h2>
         <form class="row" @submit.prevent="lookup()">
-            <label style="width:28rem">安装指纹<input required pattern="[a-f0-9]{64}" maxlength="64" x-model="install" :disabled="checking" @input="rating=null; ratingStatus=''"></label>
+            <label style="width:32rem">安装指纹或 DVE 设备码<input required pattern="(DVE_)?[a-f0-9]{64}" maxlength="68" x-model="install" :disabled="checking" @input="rating=null; ratingStatus=''"></label>
             <button class="btn-back" :disabled="checking">查看评级</button>
         </form>
         <p role="status" x-text="ratingStatus"></p>
         <template x-if="rating"><div>
             <p><strong x-text="'当前等级 '+rating.tier"></strong> <span x-text="' · 最近 '+rating.window_days+' 天'"></span></p>
+            <p x-show="rating.device_id" style="overflow-wrap:anywhere" x-text="'已验证设备码 '+(rating.device_id || '')"></p>
             <p x-text="columns.map(c=>c.name+' '+rating.metrics[c.key]).join('　')"></p>
             <template x-for="tier in tiers" :key="tier"><p>
                 <strong x-text="tier"></strong>
                 <span x-text="explain(rating,tier)"></span>
                 <small x-show="rating.legacy_days?.[tier]" x-text="'（含已验证旧记录 '+(rating.legacy_days?.[tier]||0)+' 天）'"></small>
             </p></template>
+            <template x-if="rating.source_incidents?.length"><section>
+                <h3>节点凭证共享记录</h3>
+                <p x-show="rating.source_restriction" x-text="rating.source_restriction ? '重复异地并发，设备暂限 L0 至 '+new Date(rating.source_restriction.until*1000).toLocaleString() : ''"></p>
+                <ul><template x-for="item in rating.source_incidents" :key="item.credential_id+'-'+item.generation"><li
+                    x-text="new Date(item.occurred_at*1000).toLocaleString()+' · '+item.region_a+' / '+item.region_b+' · 重叠 '+item.overlap_seconds+' 秒 · '+(item.reason==='repeated_credential_sharing'?'再次换密并限级':'首次换密')"></li></template></ul>
+            </section></template>
             <h3>人工限级</h3>
             <p x-text="rating.manual_restriction ? '已限制为 L0。原因：'+rating.manual_restriction.reason+'。'+(rating.manual_restriction.until ? '到期时间 '+new Date(rating.manual_restriction.until*1000).toLocaleString() : '长期有效。') : '当前无试点人工限级。'"></p>
             <form @submit.prevent="changeRestriction()" class="row">
@@ -116,6 +137,7 @@ function deviceTrustPolicy() {
     return {
         securePath: @json($secure_path), settings:null, revision:0, ruleVersion:1, status:'正在读取…',
         busy:false, tiers:['L1','L2','L3'], install:'', checking:false, rating:null, ratingStatus:'', reason:'', until:'',
+        sourcePolicy:null, sourceBusy:false, sourceStatus:'',
         columns:[{key:'days',name:'使用日',max:366},{key:'services',name:'服务数',max:1000000},
             {key:'bytes',name:'流量字节',max:9007199254740991},{key:'active_seconds',name:'活跃秒数',max:31622400}],
         lines(text) { return text.split(/[\r\n,，]+/).map(s=>s.trim()).filter(Boolean); },
@@ -123,6 +145,7 @@ function deviceTrustPolicy() {
             const level=rating.levels[tier];
             if(!rating.enabled) return '试点评级已关闭';
             if(level.reasons.includes('manual_device_restriction')) return '该安装已被人工限制到 L0';
+            if(level.reasons.includes('repeated_credential_sharing')) return '新凭证再次出现异地并发，设备暂限 L0';
             if(!level.enabled) return '该等级已关闭';
             if(level.eligible) return '已符合条件';
             const missing=this.columns.filter(c=>level.shortfall[c.key]>0)
@@ -160,6 +183,20 @@ function deviceTrustPolicy() {
             } catch(e){ this.status=e.message; }
             finally { this.busy=false; }
         },
+        async loadSourceSettings() {
+            this.sourceBusy=true; this.sourceStatus='';
+            try { this.sourcePolicy=await this.api('source-settings'); }
+            catch(e){ this.sourceStatus=e.message; }
+            finally { this.sourceBusy=false; }
+        },
+        async saveSourceSettings() {
+            this.sourceBusy=true;
+            try {
+                this.sourcePolicy=await this.api('source-settings',this.sourcePolicy);
+                this.sourceStatus='凭证共享设置已保存。';
+            } catch(e){ this.sourceStatus=e.message; }
+            finally { this.sourceBusy=false; }
+        },
         async lookup() {
             this.checking=true; this.rating=null; this.ratingStatus=''; this.reason=''; this.until='';
             try { this.rating=await this.api('install/'+this.install+'/rating'); }
@@ -169,7 +206,7 @@ function deviceTrustPolicy() {
         async changeRestriction() {
             if(!this.rating || this.checking || !this.reason.trim()) return;
             const id=this.rating.install_id;
-            if(id!==this.install) return;
+            if(this.rating.lookup_id!==this.install) return;
             const restrict=!this.rating.manual_restriction;
             const until=restrict && this.until ? Math.floor(new Date(this.until).valueOf()/1000) : null;
             if(until!==null && !(until>Date.now()/1000)) { this.ratingStatus='请选择未来的到期时间。'; return; }
@@ -178,7 +215,7 @@ function deviceTrustPolicy() {
             try {
                 await this.api('install/restriction',{install_id:id,restricted:restrict,reason:this.reason.trim(),until,revision:this.rating.restriction_revision});
                 this.rating=null; this.reason=''; this.until='';
-                this.rating=await this.api('install/'+id+'/rating');
+                this.rating=await this.api('install/'+this.install+'/rating');
                 this.ratingStatus=restrict?'已限制到 L0。':'已解除人工限级。';
             } catch(e){ this.ratingStatus=e.message; }
             finally { this.checking=false; }

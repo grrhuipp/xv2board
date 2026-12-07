@@ -38,6 +38,7 @@ final class InstallRatingService
             $lastAction = $this->restrictions->latest($installId);
             $manualHold = $lastAction && $lastAction['restricted'] && ($lastAction['until'] === null || $lastAction['until'] > $now->timestamp);
             $restricted = $manualHold || ($current['enabled'] && $this->manuallyRestricted($installId, $now->timestamp));
+            $sourceHold = app(DeviceSourceRiskService::class)->activeHold($installId);
             $history = $hasEffectiveUsage ? $this->legacy->creditedDays($installId, $first->timestamp, $now->timestamp) : [];
 
             $tier = 'L0';
@@ -68,6 +69,9 @@ final class InstallRatingService
                 if ($restricted) {
                     $reasons[] = 'manual_device_restriction';
                 }
+                if ($sourceHold !== null) {
+                    $reasons[] = 'repeated_credential_sharing';
+                }
                 if ($missing) {
                     $reasons[] = 'thresholds_not_met';
                 }
@@ -80,6 +84,7 @@ final class InstallRatingService
             }
             return ['tier' => $tier, 'enabled' => $current['enabled'], 'install_id' => $installId,
                 'manual_restriction' => $manualHold ? $lastAction : null, 'restriction_revision' => $lastAction['revision'] ?? 0,
+                'source_restriction' => $sourceHold,
                 'metrics' => $metrics, 'legacy_days' => $legacyDays, 'levels' => $levels, 'revision' => $current['revision'],
                 'rule_version' => $current['rule_version'], 'window_days' => $current['window_days'],
                 'window_from' => $first->timestamp, 'evaluated_at' => $now->timestamp];

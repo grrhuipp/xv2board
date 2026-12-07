@@ -64,7 +64,7 @@ final class InstallCredentialService
         }
 
         return DB::transaction(function () use ($userId, $install, $id, $legacyId, $legacySignature, $message, $supportsTiers) {
-            [, $binding, $anchor, $credential] = $this->lockBinding($userId, $install, $legacyId);
+            [, $binding, $anchor, $credential, $owner] = $this->lockBinding($userId, $install, $legacyId);
             if ($legacyId !== null && !sodium_crypto_sign_verify_detached($legacySignature, $message, base64_decode($anchor->public_key, true))) {
                 throw new HttpException(403, 'invalid_legacy_device_proof');
             }
@@ -83,7 +83,7 @@ final class InstallCredentialService
                 }
                 $now = Carbon::now()->timestamp;
                 DB::table('v2_dt_credentials')->insert([
-                    'user_id' => $userId, 'install_id' => $install, 'generation' => 1,
+                    'user_id' => $userId, 'install_id' => $owner, 'generation' => 1,
                     'binding_device_id' => $binding,
                     'protocol_secret' => Crypt::encryptString((string)Str::uuid()),
                     'created_at' => $now, 'updated_at' => $now,
@@ -97,7 +97,7 @@ final class InstallCredentialService
 
             $proxies = [];
             $leases = [];
-            $tier = $supportsTiers ? $this->ratings->evaluate($install)['tier'] : 'L0';
+            $tier = $supportsTiers ? $this->ratings->evaluate($owner)['tier'] : 'L0';
             foreach ($this->nodes->readyNodes((int)$credential->id, (int)$credential->generation) as $node) {
                 $proxy = $this->publicProxy($node, $tier);
                 if ($proxy !== null) {
@@ -135,21 +135,35 @@ final class InstallCredentialService
         if (!$user) {
             throw new HttpException(403, 'subscription_unavailable');
         }
-        $credential = DB::table('v2_dt_credentials')->where('user_id', $userId)->where('install_id', $install)
+        $hardwareOwner = DeviceHardwareIdentityService::lockedOwner($install);
+        $owner = $hardwareOwner ?? $install;
+        $credential = DB::table('v2_dt_credentials')->where('user_id', $userId)->where('install_id', $owner)
             ->lockForUpdate()->first();
-        $boundId = $legacyId ?? ($credential->binding_device_id ?? $install);
+        if ($hardwareOwner !== null && $credential && $credential->revoked_at !== null) {
+            throw new HttpException(403, 'credential_revoked');
+        }
+        $boundId = $legacyId ?? $credential->binding_device_id ?? ($hardwareOwner === null
+            ? $install : DeviceHardwareIdentityService::seatId($userId, $owner, $install));
         if ($credential && $credential->binding_device_id !== $boundId) {
             throw new HttpException(403, 'credential_revoked');
         }
-        if ($boundId !== $install) {
-            return [$user, $boundId, $this->migration->lockAnchor($userId, $boundId), $credential];
+        if ($boundId !== $owner && ($hardwareOwner === null || LegacyMigrationService::validId($boundId))) {
+            $anchor = $this->migration->lockAnchor($userId, $boundId);
+            if ($hardwareOwner !== null) {
+                $rowId = DB::table('v2_user_devices')->where('user_id', $userId)->where('device_id', $boundId)->value('id');
+                DeviceHardwareIdentityService::pinSeat($userId, $owner, (int)$rowId);
+            }
+            return [$user, $boundId, $anchor, $credential, $owner];
         }
-        $binding = DB::table('v2_user_devices')->where('user_id', $userId)->where('device_id', $install)
-            ->where('status', 1)->lockForUpdate()->first(['device_id']);
-        if (!$binding || !hash_equals($install, (string)$binding->device_id)) {
+        $binding = DB::table('v2_user_devices')->where('user_id', $userId)->where('device_id', $boundId)
+            ->where('status', 1)->lockForUpdate()->first($hardwareOwner === null ? ['device_id'] : ['id', 'device_id']);
+        if (!$binding || !hash_equals($boundId, (string)$binding->device_id)) {
             throw new HttpException(403, 'installation_not_bound');
         }
-        return [$user, $install, null, $credential];
+        if ($hardwareOwner !== null) {
+            DeviceHardwareIdentityService::pinSeat($userId, $owner, (int)$binding->id);
+        }
+        return [$user, $boundId, null, $credential, $owner];
     }
 
     private function validateLegacyId($legacyId): void

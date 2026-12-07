@@ -5,9 +5,12 @@ declare(strict_types=1);
 namespace App\Http\Controllers\V1\Admin;
 
 use App\Http\Controllers\Controller;
+use App\Services\DeviceTrust\DeviceHardwareIdentityService;
+use App\Services\DeviceTrust\DeviceSourceRiskService;
 use App\Services\DeviceTrust\DeviceTrustPolicyService;
 use App\Services\DeviceTrust\InstallRatingService;
 use App\Services\DeviceTrust\InstallRestrictionService;
+use App\Services\DeviceTrust\SourceRiskSettings;
 use App\Support\ApiResponse;
 use Illuminate\Http\Request;
 use Symfony\Component\HttpKernel\Exception\HttpException;
@@ -22,6 +25,7 @@ final class DeviceTrustPolicyController extends Controller
         }
         return view('admin.device-trust-policy', [
             'secure_path' => config('v2board.secure_path', config('v2board.frontend_admin_path', hash('crc32b', config('app.key')))),
+            'source_enabled' => config('device_trust_sources.enabled') === true,
         ]);
     }
 
@@ -44,20 +48,64 @@ final class DeviceTrustPolicyController extends Controller
         }
     }
 
-    public function rating(string $install, InstallRatingService $ratings)
+    public function sourceSettings(SourceRiskSettings $settings)
     {
-        return ApiResponse::adminData($ratings->evaluate($install));
+        abort_unless(config('device_trust_sources.enabled') === true, 404);
+        return ApiResponse::adminData($settings->snapshot());
+    }
+
+    public function saveSourceSettings(Request $request, SourceRiskSettings $settings)
+    {
+        abort_unless(config('device_trust_sources.enabled') === true, 404);
+        $revision = $request->input('revision');
+        $input = $request->input('settings');
+        if (!is_int($revision) || $revision < 0 || !is_array($input)) {
+            return ApiResponse::adminError('请提交读取到的修订号和凭证共享设置', 422);
+        }
+        try {
+            return ApiResponse::adminData($settings->save($input, $revision));
+        } catch (HttpException $e) {
+            return ApiResponse::adminError($e->getMessage(), $e->getStatusCode());
+        }
+    }
+
+    public function rating(string $install, InstallRatingService $ratings, DeviceSourceRiskService $sources)
+    {
+        try {
+            $device = $this->resolveDevice($install);
+        } catch (HttpException $e) {
+            return ApiResponse::adminError($e->getMessage(), $e->getStatusCode());
+        }
+        $owner = $device['owner_install_id'] ?? $install;
+        return ApiResponse::adminData($ratings->evaluate($owner) + [
+            'lookup_id' => $install, 'device_id' => $device['device_id'] ?? null,
+            'source_incidents' => $sources->recentIncidents($owner),
+        ]);
     }
 
     public function restriction(Request $request, InstallRestrictionService $service)
     {
         try {
-            return ApiResponse::adminData($service->record(
-                $request->only(['install_id', 'revision', 'restricted', 'reason', 'until']),
-                (int)$request->input('user.id')
-            ));
+            $input = $request->only(['install_id', 'revision', 'restricted', 'reason', 'until']);
+            if (is_string($input['install_id'] ?? null)) {
+                $device = $this->resolveDevice($input['install_id']);
+                $input['install_id'] = $device['owner_install_id'] ?? $input['install_id'];
+            }
+            return ApiResponse::adminData($service->record($input, (int)$request->input('user.id')));
         } catch (HttpException $e) {
             return ApiResponse::adminError($e->getMessage(), $e->getStatusCode());
         }
+    }
+
+    private function resolveDevice(string $lookup): ?array
+    {
+        if (!str_starts_with($lookup, 'DVE_')) {
+            return DeviceHardwareIdentityService::identityForInstall($lookup);
+        }
+        $device = DeviceHardwareIdentityService::identityForDevice($lookup);
+        if (!$device) {
+            throw new HttpException(404, '找不到已验证的硬件设备码');
+        }
+        return $device;
     }
 }

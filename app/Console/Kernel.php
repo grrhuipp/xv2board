@@ -51,6 +51,7 @@ class Kernel extends ConsoleKernel
         $schedule->command('v2board:check-trial-traffic')->hourly();
         // 入口池探活诊断日志清理（按 log_retention_hours 清理过期日志）
         $schedule->command('smartroute:ingress-log-cleanup')->hourly()->withoutOverlapping();
+        $schedule->command('device-trust:prune-source-activity')->hourly()->withoutOverlapping();
     }
 
     /**

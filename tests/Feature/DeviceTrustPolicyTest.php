@@ -255,4 +255,33 @@ class DeviceTrustPolicyTest extends TestCase
         $this->getJson($url, ['authorization' => 'policy-admin-test'])->assertOk()
             ->assertJsonPath('data.tier', 'L0')->assertJsonPath('data.install_id', $install);
     }
+
+    public function test_source_policy_requires_opt_in_and_writes_independently_of_classification(): void
+    {
+        $url = substr($this->base, 0, -strlen('policy')) . 'source-settings';
+        $admin = ['authorization' => 'policy-admin-test'];
+        $this->getJson($url, $admin)->assertNotFound();
+        config(['device_trust_sources.enabled' => true, 'device_trust_sources.min_overlap_seconds' => 17]);
+        $this->getJson($url, ['authorization' => 'policy-user-test'])->assertForbidden();
+        $snapshot = $this->getJson($url, $admin)->assertOk()->assertJsonPath('data.revision', 0)
+            ->assertJsonPath('data.settings.min_overlap_seconds', 17)->json('data');
+        $settings = ['min_overlap_seconds' => 12, 'repeat_window_seconds' => 3600, 'hold_seconds' => 600];
+        $post = fn (array $input, int $revision = 0) => $this->postJson($url,
+            ['revision' => $revision, 'settings' => $input], $admin);
+        $post($settings)->assertStatus(503);
+        require_once database_path('migrations/2026_12_07_000008_create_device_trust_source_settings.php');
+        (new \CreateDeviceTrustSourceSettings())->up();
+        foreach ([['min_overlap_seconds' => 1], ['repeat_window_seconds' => 2592001], ['hold_seconds' => '60'],
+            ['enabled' => true]] as $bad) {
+            $post(array_replace($settings, $bad))->assertStatus(422);
+        }
+        $this->assertSame($snapshot, $this->getJson($url, $admin)->assertOk()->json('data'));
+        $post($settings)->assertOk()->assertJsonPath('data.revision', 1);
+        $this->assertSame($settings, app(\App\Services\DeviceTrust\SourceRiskSettings::class)->current());
+        $post($snapshot['settings'])->assertStatus(409);
+        $post($settings, 1)->assertOk()->assertJsonPath('data.revision', 1);
+        $this->assertSame(1, $this->service->current()['rule_version']);
+        config(['device_trust_sources.enabled' => false]);
+        $post($settings, 1)->assertNotFound();
+    }
 }

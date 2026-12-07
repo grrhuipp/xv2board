@@ -1,0 +1,228 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Tests\Feature;
+
+use App\Models\UserDevice;
+use App\Services\AppClient\AppClientSettings;
+use App\Services\DeviceTrust\DeviceHardwareIdentityService;
+use App\Services\DeviceTrust\NodeCredentialService;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\Crypt;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
+use Tests\TestCase;
+
+/** The issuer is a synthetic stand-in for a separately operated hardware attestor. No hardware claims are inferred here. */
+final class DeviceTrustHardwareTest extends TestCase
+{
+    private string $issuer;
+    private string $url;
+    private string $subject;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        $this->issuer = sodium_crypto_sign_keypair();
+        $this->subject = hash('sha256', 'synthetic-attested-device');
+        Carbon::setTestNow(Carbon::createFromTimestamp(1800000000));
+        config([
+            'database.default' => 'hardware_test',
+            'database.connections.hardware_test' => ['driver' => 'sqlite', 'database' => ':memory:', 'prefix' => ''],
+            'app.key' => 'base64:' . base64_encode(random_bytes(32)),
+            'cache.default' => 'array', 'device_trust.enabled' => true,
+            'device_trust.test_user_ids' => [1,2,3],
+            'device_trust.nodes' => [7 => ['token' => str_repeat('x',32), 'l0_host'=>'127.0.0.1', 'l0_port'=>10789]],
+            'device_trust_hardware.enabled' => true, 'device_trust_hardware.site_id' => 'fixture.example',
+            'device_trust_hardware.id_key' => base64_encode(random_bytes(32)),
+            'device_trust_hardware.providers' => ['fixture' => $this->pub($this->issuer)],
+        ]);
+        require_once database_path('migrations/2026_12_07_000001_create_device_trust_pilot.php');
+        require_once database_path('migrations/2026_12_07_000006_create_device_trust_hardware.php');
+        (new \CreateDeviceTrustPilot())->up();
+        (new \CreateDeviceTrustHardware())->up();
+        Schema::create('v2_user', function (Blueprint $t) {
+            $t->integer('id')->primary(); $t->string('token'); $t->string('email'); $t->string('uuid');
+            foreach (['u','d','banned','speed_limit'] as $field) $t->integer($field)->default(0);
+            $t->integer('transfer_enable')->default(2000); $t->integer('group_id')->default(9);
+            $t->integer('device_limit')->default(1); $t->integer('expired_at')->nullable();
+        });
+        Schema::create('v2_user_devices', function (Blueprint $t) {
+            $t->increments('id'); $t->integer('user_id'); $t->string('device_id'); $t->integer('status');
+            $t->integer('updated_at')->nullable();
+        });
+        Schema::create('v2_server_v2node', function (Blueprint $t) {
+            $t->integer('id')->primary(); $t->string('protocol'); $t->string('group_id'); $t->string('network'); $t->integer('tls');
+        });
+        DB::table('v2_server_v2node')->insert(['id'=>7,'protocol'=>'vless','group_id'=>'[9]','network'=>'tcp','tls'=>0]);
+        foreach ([1,2,3,4] as $id) {
+            DB::table('v2_user')->insert(['id'=>$id,'token'=>"token-$id",'uuid'=>"uuid-$id",'email'=>"$id@test.invalid"]);
+        }
+        $this->url = '/api/v1/' . AppClientSettings::path() . '/device-trust/';
+    }
+
+    protected function tearDown(): void
+    {
+        Carbon::setTestNow();
+        DB::purge('hardware_test');
+        parent::tearDown();
+    }
+
+    private function pub(string $pair): string { return base64_encode(sodium_crypto_sign_publickey($pair)); }
+    private function fingerprint(string $pair): string { return hash('sha256', sodium_crypto_sign_publickey($pair)); }
+    private function sign(string $pair, string $message): string
+    {
+        return base64_encode(sodium_crypto_sign_detached($message, sodium_crypto_sign_secretkey($pair)));
+    }
+
+    private function send(string $path, array $body, int $user = 1)
+    {
+        return $this->postJson($this->url . $path, $body, ['Authorization' => "token-$user"]);
+    }
+
+    private function seat(int $user, string $pair): void
+    {
+        DB::table('v2_user_devices')->insert(['user_id'=>$user, 'device_id'=>$this->fingerprint($pair), 'status'=>1]);
+    }
+
+    private function proof(string $pair, int $user = 1, ?string $subject = null): array
+    {
+        $base = ['public_key' => $this->pub($pair),'provider'=>'fixture'];
+        $challenge = $this->send('hardware/challenge', $base, $user)->assertOk()->json('data');
+        self::assertSame(implode("\n", ['XV2B-DVE-BIND-V1','fixture.example','fixture',(string)$user,$this->fingerprint($pair),
+            $challenge['challenge_id'],(string)$challenge['expires_at']]), $challenge['message']);
+        $subject = $subject ?? $this->subject;
+        $signed = $challenge['message'] . "\n" . $subject;
+        return $base + ['subject'=>$subject,'challenge_id'=>$challenge['challenge_id'],
+            'attestor_signature'=>$this->sign($this->issuer, $signed),'signature'=>$this->sign($pair, $signed)];
+    }
+
+    private function configProof(string $pair, int $user = 1): array
+    {
+        $base = ['public_key' => $this->pub($pair)];
+        $challenge = $this->send('challenge', $base, $user)->assertOk()->json('data');
+        return $base + ['challenge_id'=>$challenge['challenge_id'], 'signature'=>$this->sign($pair, $challenge['message'])];
+    }
+
+    private function requestConfig(string $pair, int $user = 1)
+    {
+        return $this->send('config', $this->configProof($pair, $user), $user);
+    }
+
+    private function ack(): array
+    {
+        $node = app(NodeCredentialService::class);
+        $sync = $node->sync(7);
+        $node->acknowledge(7, ['revision'=>$sync['revision'],'digest'=>$sync['digest'],'loaded_count'=>count($sync['credentials'])]);
+        return $sync['credentials'];
+    }
+
+    public function test_hardware_recovery_reuses_full_seats_rotates_every_account_and_preserves_canonical_attribution(): void
+    {
+        $old = sodium_crypto_sign_keypair();
+        $new = sodium_crypto_sign_keypair();
+        $owner = $this->fingerprint($old);
+        $this->seat(1,$old);
+        $this->seat(2,$old);
+        $this->requestConfig($old)->assertStatus(202);
+        $this->requestConfig($old,2)->assertStatus(202);
+        $previous = $this->ack();
+        $this->requestConfig($old)->assertOk();
+        $proof = $this->proof($old);
+        $registered = $this->send('hardware/bind',$proof)->assertOk()->assertJsonPath('data.state','registered')->json('data');
+        self::assertMatchesRegularExpression('/^DVE_[0-9a-f]{64}$/D',$registered['device_id']);
+        $this->send('hardware/bind',$proof)->assertStatus(409);
+        $this->send('hardware/bind',$this->proof($old,2),2)->assertOk()
+            ->assertJsonPath('data.device_id',$registered['device_id'])->assertJsonPath('data.state','current');
+
+        $late = $this->configProof($old,2);
+        Carbon::setTestNow(Carbon::now()->addSeconds(10));
+        $this->send('hardware/bind',$this->proof($new))->assertOk()->assertJsonPath('data.state','recovered')
+            ->assertJsonPath('data.device_id',$registered['device_id'])->assertJsonPath('data.install_id',$this->fingerprint($new));
+        $this->send('config',$late,2)->assertForbidden()->assertJsonPath('code','hardware_holder_superseded');
+        $this->requestConfig($new)->assertStatus(202);
+        $rows = $this->ack();
+        self::assertCount(2,$rows);
+        foreach ($rows as $i => $row) {
+            self::assertSame(2,$row['generation']);
+            self::assertNotSame($previous[$i]['uuid'],$row['uuid']);
+        }
+        $this->requestConfig($new,2)->assertOk()->assertJsonPath('data.generation',2)
+            ->assertJsonPath('data.install_id',$this->fingerprint($new));
+        self::assertSame([$owner], DB::table('v2_dt_credentials')->distinct()->pluck('install_id')->all());
+        self::assertSame(2,DB::table('v2_user_devices')->where('status',1)->count());
+        $node = app(NodeCredentialService::class);
+        self::assertSame($owner,$node->resolveUsageCredential(7, (string)$rows[0]['credential_id'], 1, 1800000000, 1800000010)['install_id']);
+        self::assertSame(1800000010,(int)DB::table('v2_dt_node_grants')->where('generation',1)->max('lease_until'));
+
+        // A fresh account may already have a legitimate seat for the new holder.
+        $this->seat(3,$new);
+        $this->requestConfig($new,3)->assertStatus(202);
+        self::assertCount(3,$this->ack());
+        $this->requestConfig($new,3)->assertOk()->assertJsonPath('data.install_id',$this->fingerprint($new));
+        self::assertSame($owner,DB::table('v2_dt_credentials')->where('user_id',3)->value('install_id'));
+
+        config(['device_trust_hardware.enabled'=>false,'device_trust_hardware.providers'=>[]]);
+        $this->send('challenge',['public_key'=>$this->pub($old)])->assertForbidden();
+        $this->send('challenge',['public_key'=>$this->pub($old),'legacy_device_id'=>'dev_Old'])->assertForbidden();
+        $this->requestConfig($new)->assertOk();
+        $this->send('hardware/challenge',['public_key'=>$this->pub($old),'provider'=>'fixture'])->assertNotFound();
+        self::assertSame($owner,DeviceHardwareIdentityService::identityForDevice($registered['device_id'])['owner_install_id']);
+    }
+
+    public function test_proof_binds_both_signers_nonce_subject_current_subscription_and_original_site(): void
+    {
+        $pair = sodium_crypto_sign_keypair();
+        $this->seat(1,$pair);
+        $proof = $this->proof($pair);
+        foreach (['attestor_signature','signature'] as $field) {
+            $this->send('hardware/bind',array_replace($proof,[$field=>base64_encode(random_bytes(64))]))->assertForbidden();
+        }
+        $this->send('hardware/bind',array_replace($proof,['subject'=>hash('sha256','self_reported')]))->assertForbidden();
+        $this->send('hardware/bind',$proof,2)->assertStatus(409);
+        $this->send('hardware/bind',$proof,4)->assertNotFound();
+        $this->send('hardware/bind',$proof+['device_id'=>'DVE_'.str_repeat('a',64)])->assertStatus(422);
+        $this->send('hardware/challenge',['provider'=>'unsupported','public_key'=>$this->pub($pair)])->assertStatus(422);
+        config(['device_trust_hardware.site_id'=>'other-site']);
+        $this->send('hardware/bind',$proof)->assertStatus(503)->assertJsonPath('code','hardware_identity_scope_changed');
+        config(['device_trust_hardware.site_id'=>'fixture.example']);
+        Carbon::setTestNow(Carbon::now()->addSeconds(120));
+        $this->send('hardware/bind',$proof)->assertStatus(409);
+        self::assertSame(0,DB::table('v2_dt_hw_devices')->count());
+        $this->send('hardware/bind',$this->proof($pair))->assertOk();
+        $this->send('hardware/bind',$this->proof($pair,1,hash('sha256','other-device')))->assertStatus(409);
+        self::assertSame(1,DB::table('v2_dt_hw_devices')->count());
+    }
+
+    public function test_retired_holder_ineligible_and_revoked_seat_cannot_be_reattached(): void
+    {
+        $old = sodium_crypto_sign_keypair();
+        $new = sodium_crypto_sign_keypair();
+        $stale = sodium_crypto_sign_keypair();
+        $this->seat(1,$old);
+        $this->send('hardware/bind',$this->proof($old))->assertOk();
+        $this->requestConfig($old)->assertStatus(202);
+        $earlierChallenge = $this->proof($stale);
+        $this->send('hardware/bind',$this->proof($new))->assertOk();
+        $this->send('hardware/bind',$earlierChallenge)->assertStatus(409);
+        $this->send('hardware/bind',$this->proof($old))->assertStatus(409);
+        UserDevice::unbindDevice(1,$this->fingerprint($old));
+        DB::table('v2_user_devices')->where('user_id',1)->update(['status'=>1]);
+        $this->send('hardware/bind',$this->proof($stale))->assertForbidden();
+        $this->send('challenge',['public_key'=>$this->pub($new)])->assertForbidden();
+        self::assertCount(0,$this->ack());
+    }
+
+    public function test_distinct_preexisting_installation_cannot_be_absorbed_or_lose_its_record(): void
+    {
+        $a = sodium_crypto_sign_keypair(); $b = sodium_crypto_sign_keypair();
+        $this->seat(1,$a); $this->seat(2,$b);
+        $this->send('hardware/bind',$this->proof($a))->assertOk();
+        $this->requestConfig($b,2)->assertStatus(202);
+        $this->send('hardware/bind',$this->proof($b))->assertStatus(409)->assertJsonPath('code','install_has_separate_history');
+        self::assertSame($this->fingerprint($b),DB::table('v2_dt_credentials')->where('user_id',2)->value('install_id'));
+        self::assertNull(DeviceHardwareIdentityService::identityForInstall($this->fingerprint($b)));
+    }
+}

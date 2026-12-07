@@ -134,6 +134,7 @@ class UserDevice extends Model
     public static function deactivateMatching(\Illuminate\Database\Eloquent\Builder $devices): int
     {
         return \Illuminate\Support\Facades\DB::transaction(function () use ($devices) {
+            \App\Services\DeviceTrust\DeviceHardwareIdentityService::revokeMatching($devices);
             \App\Services\DeviceTrust\LegacyMigrationService::revokeMatching($devices);
             return $devices->update(['status' => 0, 'updated_at' => time()]);
         }, 3);

@@ -270,6 +270,78 @@ final class DeviceTrustRatingTest extends TestCase
         return [[6, 14], [12, 24]];
     }
 
+    public function test_recovered_device_keeps_usage_and_restrictions_across_signing_keys(): void
+    {
+        $this->createMigratedInstallation();
+        require_once database_path('migrations/2026_12_07_000005_create_device_trust_restrictions.php');
+        require_once database_path('migrations/2026_12_07_000006_create_device_trust_hardware.php');
+        require_once database_path('migrations/2026_12_07_000007_create_device_trust_source_events.php');
+        (new \CreateDeviceTrustRestrictions())->up();
+        (new \CreateDeviceTrustHardware())->up();
+        (new \CreateDeviceTrustSourceEvents())->up();
+        config(['device_trust.enabled' => true, 'device_trust_sources.enabled' => true,
+            'device_trust.legacy_migration' => true, 'device_trust.test_user_ids' => [1],
+            'device_trust.legacy_history_days' => 15, 'device_trust.legacy_history_ceiling' => 3]);
+        $this->app->instance(InstallRatingService::class, $this->rating);
+        Cache::forever('rating-admin', ['id' => 71, 'is_admin' => 1]);
+        $admin = ['Authorization' => 'rating-admin'];
+        $restriction = '/' . collect(app('router')->getRoutes()->getRoutes())->first(fn($route) =>
+            str_ends_with($route->uri(), '/device-trust/install/restriction'))->uri();
+        $read = fn($id) => $this->getJson(dirname($restriction) . '/' . $id . '/rating', $admin);
+
+        // Persist the identity mapping resulting from a verified recovery.
+        $device = 'DVE_' . hash('sha256', 'proven hardware');
+        $recovered = hash('sha256', 'reinstalled signing key');
+        $other = hash('sha256', 'different machine on same account');
+        DB::table('v2_dt_hw_devices')->insert(['device_id' => $device, 'owner_install_id' => $this->install,
+            'current_install_id' => $recovered, 'last_challenge' => 2]);
+        foreach ([$this->install, $recovered] as $key) {
+            DB::table('v2_dt_hw_keys')->insert(['install_id' => $key, 'device_id' => $device]);
+        }
+        $now = now()->timestamp;
+        $t = $this->timestamp('2026-12-06 11:00:00');
+        $service = hash('sha256', 'one service');
+        $this->sample($t, $t + 3, [$this->obs($service, 10, $t, $t + 3)]);
+        $this->sample($t + 2, $t + 5, [$this->obs($service, 20, $t + 2, $t + 5)], 2, 2, 2);
+        $this->sample($t, $t + 6, [$this->obs($service, 99, $t, $t + 6)], 2, 1, 1, $other);
+        foreach (['2026-12-05', '2026-12-06'] as $day) {
+            DB::table('v2_dt_legacy_days')->insert(['user_id' => 1, 'device_id' => 'dev_old',
+                'day_start' => $this->timestamp($day), 'frozen_tier' => 1]);
+        }
+        $metrics = ['days' => 1, 'services' => 1, 'bytes' => 30, 'active_seconds' => 5];
+        foreach ([$device, $this->install, $recovered] as $key) {
+            $read($key)->assertOk()->assertJsonPath('data.device_id', $device)
+                ->assertJsonPath('data.install_id', $this->install)->assertJsonPath('data.metrics', $metrics)
+                ->assertJsonPath('data.legacy_days.L1', 1)->assertJsonPath('data.tier', 'L1');
+        }
+        $read('DVE_' . $other)->assertNotFound();
+
+        $incident = ['install_id' => $this->install, 'credential_id' => 1, 'region_a' => 'CN-BJ', 'region_b' => 'CN-GD',
+            'started_at' => $now - 15, 'overlap_seconds' => 10];
+        DB::table('v2_dt_source_incidents')->insert($incident + ['generation' => 1, 'new_generation' => 2,
+            'reason' => 'credential_rotated', 'occurred_at' => $now - 1]);
+        $read($recovered)->assertJsonPath('data.tier', 'L1')->assertJsonPath('data.source_restriction', null)
+            ->assertJsonPath('data.source_incidents.0.reason', 'credential_rotated');
+        DB::table('v2_dt_source_incidents')->insert($incident + ['generation' => 2, 'new_generation' => 3,
+            'reason' => 'repeated_credential_sharing', 'occurred_at' => $now, 'hold_until' => $now + 60]);
+        $read($device)->assertJsonPath('data.tier', 'L0')->assertJsonPath('data.source_restriction.until', $now + 60)
+            ->assertJsonPath('data.levels.L1.reasons', ['repeated_credential_sharing'])->assertJsonPath('data.metrics', $metrics);
+        $read($other)->assertJsonPath('data.tier', 'L1')->assertJsonPath('data.source_incidents', [])
+            ->assertJsonPath('data.metrics.bytes', 99);
+
+        $action = ['install_id' => $device, 'revision' => 0, 'restricted' => true, 'reason' => 'manual review', 'until' => null];
+        $this->postJson($restriction, $action, $admin)->assertOk()->assertJsonPath('data.revision', 1);
+        $read($recovered)->assertJsonPath('data.levels.L1.reasons', ['manual_device_restriction', 'repeated_credential_sharing']);
+        Carbon::setTestNow(Carbon::createFromTimestamp($now + 60));
+        $read($this->install)->assertJsonPath('data.tier', 'L0')->assertJsonPath('data.source_restriction', null)
+            ->assertJsonPath('data.manual_restriction.reason', 'manual review');
+        $this->postJson($restriction, array_replace($action, [
+            'install_id' => $recovered, 'revision' => 1, 'restricted' => false,
+        ]), $admin)->assertOk()->assertJsonPath('data.revision', 2);
+        $read($device)->assertJsonPath('data.tier', 'L1')->assertJsonPath('data.metrics', $metrics)
+            ->assertJsonPath('data.legacy_days.L1', 1)->assertJsonCount(2, 'data.source_incidents');
+    }
+
     /** @dataProvider historicalDailyAllowances */
     public function test_historical_weights_grace_and_daily_allowance_at_rule_change(int $dailyCap, int $expectedTime): void
     {

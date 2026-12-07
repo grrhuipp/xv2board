@@ -25,6 +25,7 @@ final class DeviceTrustPilotRoute
             $router->post('sync', 'V1\DeviceTrust\DeviceTrustNodeController@sync');
             $router->post('ack', 'V1\DeviceTrust\DeviceTrustNodeController@ack');
             $router->post('usage', 'V1\DeviceTrust\DeviceTrustUsageController@store');
+            $router->post('source-activity', 'V1\DeviceTrust\DeviceSourceActivityController@store');
         });
     }
 }

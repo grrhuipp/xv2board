@@ -108,6 +108,18 @@ class NodeCredentialService
             if ($count !== $entries->count()) {
                 $this->reject(409, 'snapshot_changed');
             }
+            // Rotation and hardware recovery both take an exclusive credential lock before
+            // truncating grants. A concurrent ACK must never reopen a retired generation.
+            if ($entries->isNotEmpty()) {
+                $current = DB::table(self::CREDENTIALS)->whereIntegerInRaw('id', $entries->pluck('id')->all())
+                    ->orderBy('id')->sharedLock()->get(['id', 'generation', 'revoked_at'])->keyBy('id');
+                foreach ($entries as $entry) {
+                    $live = $current->get($entry->id);
+                    if (!$live || $live->revoked_at !== null || (int)$live->generation !== (int)$entry->generation) {
+                        $this->reject(409, 'snapshot_changed');
+                    }
+                }
+            }
             $policy = null;
             if (!hash_equals($digest, $this->digest($entries->all()))) {
                 $policy = app(DeviceTrustPolicyService::class)->nodePolicy();
@@ -246,8 +258,29 @@ class NodeCredentialService
             ->orderBy('c.id')
             ->select(['c.id', 'c.generation', 'c.user_id', 'c.install_id', 'c.binding_device_id',
                 'c.protocol_secret', 'u.expired_at', 'u.speed_limit', 'u.device_limit']);
-        return $eligible->where(function ($q) {
+        $hardware = Schema::hasTable('v2_dt_hw_seats');
+        if ($hardware) {
+            $eligible->whereNotExists(function ($q) {
+                $q->selectRaw('1')->from('v2_dt_hw_seats as hs')
+                    ->whereColumn('hs.user_id', 'c.user_id')->whereColumn('hs.owner_install_id', 'c.install_id')
+                    ->where(function ($bad) {
+                        $bad->where('hs.revoked', true)->orWhereColumn('hs.binding_row', '<>', 'b.id');
+                    });
+            });
+        }
+        return $eligible->where(function ($q) use ($hardware) {
             $q->whereColumn('c.binding_device_id', '=', DeviceIdentitySql::column('c.install_id'));
+            if ($hardware) {
+                // A separately bound account may hold the physical device's newer key as its ordinary seat.
+                $q->orWhereExists(function ($seat) {
+                    $seat->selectRaw('1')->from('v2_dt_hw_seats as hs')
+                        ->join('v2_dt_hw_devices as hd', 'hd.owner_install_id', '=', 'hs.owner_install_id')
+                        ->join('v2_dt_hw_keys as hk', 'hk.device_id', '=', 'hd.device_id')
+                        ->whereColumn('hs.user_id', 'c.user_id')->whereColumn('hs.owner_install_id', 'c.install_id')
+                        ->whereColumn('hs.binding_row', 'b.id')->where('hs.revoked', false)
+                        ->whereColumn('hk.install_id', '=', DeviceIdentitySql::column('c.binding_device_id'));
+                });
+            }
             if (config('device_trust.legacy_migration', false)) {
                 $q->orWhereExists(function ($a) {
                     $a->selectRaw('1')->from('v2_dt_legacy_anchors as a')
