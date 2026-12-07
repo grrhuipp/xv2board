@@ -1,0 +1,103 @@
+{
+  "fixture_version": 1,
+  "notice": "Public, deterministic TEST seed, nonce and traffic. Never use this seed or fixed challenge in a deployed application. Real challenge IDs are random, single-use, and strictly bound to account and installation. Fixed timestamps are for frozen-clock tests only.",
+  "clock": {
+    "acknowledged_at_unix": 1796601600,
+    "received_at_unix": 1796601610
+  },
+  "signing": {
+    "algorithm": "Ed25519",
+    "public_test_seed_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+    "account_id": 41,
+    "challenge_request": {
+      "public_key": "A6EHv/POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg="
+    },
+    "challenge_response": {
+      "code": "ok",
+      "data": {
+        "install_id": "56475aa75463474c0285df5dbf2bcab73da651358839e9b77481b2eab107708c",
+        "challenge_id": "79f938db318d4a2ab5a654a24624d9fe1afcd30b418d4745a55958330a21459f",
+        "message": "XV2B-DEVICE-CONFIG-V1\n41\n56475aa75463474c0285df5dbf2bcab73da651358839e9b77481b2eab107708c\n79f938db318d4a2ab5a654a24624d9fe1afcd30b418d4745a55958330a21459f",
+        "expires_at": 1796601720
+      }
+    },
+    "config_request": {
+      "public_key": "A6EHv/POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg=",
+      "challenge_id": "79f938db318d4a2ab5a654a24624d9fe1afcd30b418d4745a55958330a21459f",
+      "signature": "IAjXKLa3g4GHaDFolg/QtQYXRc7XVl+d5OxeWwLep7MjdwuMd2+umRz1QGbmxcZAscOp89JX40TfUQyG5fnDBw=="
+    },
+    "expected_pending": {
+      "code": "node_pending",
+      "data": {
+        "install_id": "56475aa75463474c0285df5dbf2bcab73da651358839e9b77481b2eab107708c",
+        "tier": "L0",
+        "retry_after_seconds": 3
+      }
+    }
+  },
+  "usage": {
+    "node_id": 7,
+    "body": {
+      "schema_version": 1,
+      "batch_id": "9f52f610-9f08-46cb-9d86-a408a8f6f000",
+      "records": [
+        {
+          "sample_id": "11b7bc1a-cfed-4cf7-9872-8585f6d12b37",
+          "credential_id": "1",
+          "generation": 1,
+          "protocol": "vless",
+          "started_at": 1796601600,
+          "ended_at": 1796601610,
+          "bytes_up": 1180,
+          "bytes_down": 2100,
+          "rule_version": 1,
+          "observations": [
+            {
+              "service_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "bytes_up": 1000,
+              "bytes_down": 1800,
+              "active": [
+                [
+                  1796601600,
+                  1796601603
+                ],
+                [
+                  1796601605,
+                  1796601609
+                ]
+              ]
+            },
+            {
+              "service_id": null,
+              "bytes_up": 130,
+              "bytes_down": 100,
+              "active": [
+                [
+                  1796601601,
+                  1796601605
+                ]
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "expected_first_ack": {
+      "accepted": true,
+      "duplicate": false,
+      "records_received": 1,
+      "records_inserted": 1
+    },
+    "expected_retry_ack": {
+      "accepted": true,
+      "duplicate": true,
+      "records_received": 1,
+      "records_inserted": 0
+    },
+    "expected_reconcile": {
+      "samples": 1,
+      "bytes_up": "1180",
+      "bytes_down": "2100"
+    }
+  }
+}

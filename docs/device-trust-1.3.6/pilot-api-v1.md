@@ -1,0 +1,93 @@
+# XV2B 安装凭证与节点用量联调契约 v1
+
+适用对象是待发 App 1.3.6 和 V2Node 的开发者。本轮在独立测试站上打通一台 VLESS/TCP 节点，使用合成账号和 L0 测试入口。五个新增端点均使用 POST、JSON，返回 private/no-store。旧 App 的登录、设备名额、SmartRoute、普通 SUB、UniProxy 继续由各自原接口处理。切换生产认证、停收旧 App 上报及等级迁移需要另行联合验收。
+
+## 测试站准备
+
+本轮隔离的是新接口的签发与用量归属。旧登录响应仍携带旧订阅配置；当前设备未匹配时，旧下发逻辑可能选中同账号另一台活跃设备的档案。即使测试 App 忽略这段响应，能够查看响应的人仍能读取它。因此当前仅使用独立合成账号与测试线路。接入真实存量账号前，需要覆盖旧登录内嵌配置、订阅、清单、provider 和缓存的授权，并与原机兼容待遇一起验收。
+
+1. 使用独立测试库、测试 APP_KEY 和现有 XV2B 基表。运行 `php artisan migrate --path=database/migrations/2026_12_07_000001_create_device_trust_pilot.php` 建立六张 `v2_dt_*` 表。测试数据库需与线上隔离。
+2. 未设置 `DEVICE_TRUST_ENABLED` 时，新接口在查询认证表之前返回 404。仅在测试站把它设为 `true`，把 `DEVICE_TRUST_TEST_USER_IDS` 设为测试账号 ID 列表，例如 `41,42`。Laravel 配置缓存启用时，按测试站既有方式刷新缓存。
+3. `DEVICE_TRUST_TEST_NODES` 是以节点 ID 为键的 JSON 对象。每台测试节点配置独有的 `token`（可执行 `php -r "echo bin2hex(random_bytes(32));"` 随机生成）、`l0_host`、`l0_port`，可选 `l0_sni` 和 `lease_seconds`（默认 120，范围 30–300）。配置示意如下，替换占位值。
+
+```json
+{"7":{"token":"<独立生成的随机节点密钥>","l0_host":"pilot.example.test","l0_port":443,"l0_sni":"pilot.example.test","lease_seconds":120}}
+```
+
+节点须在测试站已有 V2Node 节点表内，账号有该组权限、有效套餐和可用流量。远端测试入口使用 VLESS TCP + TLS，校验证书和 SNI。明文测试仅支持 127.0.0.1 或 ::1。此阶段使用普通 TCP，无 Reality、Vision、ECH、自定义加密或传输伪装。
+
+## App 领取连接配置
+
+App 路由默认前缀为 `/api/v1/app/device-trust`。站点自定义 App 路径时替换 `app` 这一段。两个请求的 `Authorization` 头沿用 App 登录的账号令牌原值。试点安装生成 Ed25519 密钥对，私钥留在设备，`install_id` 为 32 字节原始公钥的 SHA-256 小写十六进制。使用测试账号的已有设备绑定流程登记此指纹，后台须能查到该账号下同一指纹的有效绑定。这里不会按旧设备码字符串认领历史。正式旧包原机迁移另行验收。
+
+对首次使用的**合成测试账号**，调用原 `POST /api/v1/{App路径}/login`，发送 `email, password, device_id, app_version, os_type`，其中 `device_id` 填上述公钥指纹。读取响应的 `token` 后直接走下面的挑战流程。此试点路径跳过旧 SmartRoute 注册及旧登录响应里的内嵌配置。切账号时使用同一把安装私钥重新登录，两个账号各占自己的一个设备名额。原机覆盖升级、旧绑定已满等存量情况不走这个新装流程。
+
+| 顺序 | 请求 | 预期响应 |
+| --- | --- | --- |
+| 1 | `POST /challenge`，正文 `{"public_key":"<标准 Base64 公钥>"}` | 200，`data` 含 `install_id, challenge_id, message, expires_at`。随机挑战有效 120 秒。 |
+| 2 | `POST /config`，正文 `{"public_key":"…","challenge_id":"…","signature":"…"}` | 首次创建该账号与安装的凭证。节点未确认加载时返回 202、`code=node_pending` 和 `data.retry_after_seconds`，没有连接密码。 |
+| 3 | 按 Retry-After 等待，再从步骤 1 获取新挑战并请求配置 | 节点确认后返回 200、`code=ok`。读取 `data.install_id, tier, credential_id, generation, valid_until, proxies`。本轮固定 L0。 |
+
+签名对服务端返回的 `message` 取 UTF-8 原始字节，采用 Ed25519 detached signature，再将 64 字节结果用带填充的标准 Base64 编码。消息恰为四行，用 LF 连接，末尾无换行。字段依次是固定文本 `XV2B-DEVICE-CONFIG-V1`、十进制账号 ID、安装指纹、挑战编号。已消费或过期的挑战返回 409，应取新挑战。错误签名或失效绑定返回 403。测试 App 按当前站点、账号及安装隔离配置，在 `valid_until`（Unix 秒，取本次返回节点中最早的租约截止时间）之前重新验签刷新。节点登录使用 `proxies[].uuid` 内的独立随机 VLESS 密码。一个安装切换付费账号后领取另一份密码。
+
+XV2B 验证的是安装私钥的持有证明。平台若允许导出或备份复制整份私钥，该副本也能生成有效签名。App 端的密钥保护与重装/迁移行为需要在各平台实机验收。已经交付给设备的标准 VLESS 密码同样可被复制，后续轮换入口的领取仍须重新验证安装身份。
+
+## V2Node 拉取、加载和上报
+
+节点前缀固定为 `/api/v1/device-trust/node`。每次携带 `Authorization: Bearer <本节点密钥>`、`X-Node-Id: <本节点十进制 ID>`、`Content-Type: application/json`。共用密钥、节点与密钥不匹配会返回 401。
+
+1. `POST /sync`，正文 `{}`。响应给出 `revision, digest, lease_seconds, credentials[]`。每项含 `credential_id`（十进制字符串）、`generation, account_id, protocol, uuid, account_speed_limit, account_device_limit, expires_at`。两个摘要字段均按原字符串回送。响应包含**额外安装凭证的全量快照**。节点应保留原账号的普通认证用户，将新连接映射回实际付费账号，同账号的多个凭证共享账号限额。
+2. 收到完整快照后，先把增删变更真正加载到核心，再 `POST /ack`，正文 `{"revision":"<本次 revision>","digest":"<本次 digest>","loaded_count":1}`。计数等于本次全部安装凭证数，清空时填 0。成功返回 `revision, lease_until`（Unix 秒）。加载失败不 ACK。过期或快照变化返回 409，重新同步。有效租约内同一份 ACK 可重试，截止时间固定。节点在截止前主动请求新快照、加载并确认；租约到期时停用试点凭证，普通账号仍走原认证。
+3. `POST /usage` 只发已确认凭证的用量增量。不发送账号密码、设备码、域名、IP、URL 或 VLESS UUID。后台按节点、凭证编号/代次及发生时的有效租约查出归属账号和安装。只有已认证的连接才能产生设备用量。多节点并发的时长保留区间供后续合并。
+
+```json
+{
+  "schema_version": 1,
+  "batch_id": "00000000-0000-4000-8000-000000000010",
+  "records": [{
+    "sample_id": "00000000-0000-4000-8000-000000000011",
+    "credential_id": "23",
+    "generation": 1,
+    "protocol": "vless",
+    "started_at": 1800000000,
+    "ended_at": 1800000005,
+    "bytes_up": 100,
+    "bytes_down": 200,
+    "rule_version": 1,
+    "observations": [{"service_id": null, "bytes_up": 90, "bytes_down": 180, "active": [[1800000000,1800000005]]}]
+  }]
+}
+```
+
+上例时间和凭证编号是合成值。连到测试站时，换为节点已 ACK 的实际编号、代次及已发生区间。`bytes_up` 为设备上传，`bytes_down` 为设备下载，单位均为原始字节。外层为含保活的总增量，`observations` 记录实际传输证据，各服务上下行分别相加不超过外层总数。只有保活时可用空数组。服务标识为站内跨节点稳定的 64 位十六进制摘要；未归类纯 IP 使用 JSON null，保留其传输和时间证据。首版固定 `rule_version=1`。正式站点规则下发、灰名单权重与等级计算在后续阶段接入。
+
+- 时间统一为半开区间 `[started_at, ended_at)`（Unix 秒）。每条最多 1 小时，须在同一个站点自然日，使用面板 `app.timezone` 拆分；也要在租约出现空档和凭证代次变化处拆分。首次上报支持过去 90 天内完整有效的样本，结束时间不能晚于面板当前时间。
+- 每批 1–128 条，最多 256 KiB。每条记录最多 64 个服务，每个服务最多 64 段已排序、无重叠的活跃区间。每个非空 observation 至少一段。不同服务可以同时活跃。
+- 将 `sample_id` 与增量一并持久化，重启及重新打包后继续使用原 ID。首次成功返回 `{"accepted":true,"duplicate":false,"records_received":1,"records_inserted":1}`。原批重发返回 `duplicate:true, records_inserted:0`，换批重发原样本返回 `duplicate:false, records_inserted:0`。复用 ID 且内容变化返回 409，整批回滚。未知凭证区间、错误字段、规则或时间返回 422。遇到 409/422 须排查本地批次，不可通过重建样本 ID 再加一笔。
+
+## 一台节点对账
+
+把每个试点样本的原始增量按 `account_id` 汇入节点原有账路，与该账号本次其他原始增量合并后，向原 `UniProxy/push` 记一遍。沿用面板既有倍率。不要把 `credential_id` 作为 V2B 用户 ID 投账。新 `/usage` 只写影子表，重试它不会触发任何扣量。旧 `push` 沿用既有语义，不能因影子批次超时而重放同一笔旧账。
+
+```sh
+php artisan device-trust:reconcile 7 2026-12-07T00:00:00Z 2026-12-07T00:10:00Z
+```
+
+命令只读指定节点的完整样本，输出 `totals`、`accounts[]`、`installs[]`，字节总数为十进制字符串。按账号和按安装求和都应回到同一总计。时间范围切开样本时会返回 `sample_crosses_window`，需把边界移到采样边界。对比旧账时要选可区分普通连接的独立测试流量，先核原始增量，再核原始增量乘节点倍率的扣量。
+
+## 可运行示例与验收范围
+
+- [公开签名和用量测试向量](../../tests/Fixtures/device-trust-v1.json)含完整请求、回执和对账预期。App 可用测试 seed 核对公钥、指纹和签名字节；节点可用 `usage.body` 验证样本序列化。冻结时钟下，样本首次入库 1 条、原批重送入库 0 条，按账号与安装分别对得上传 1180 字节、下载 2100 字节。seed 和固定挑战只用于测试。
+- [旧版 HTTP 兼容用例](../../tests/Feature/DeviceTrustLegacyCompatibilityTest.php)分别在关闭试点、开启试点、误调试点接口被拒后运行旧版密码登录、设备注册、App 加密配置和第三方订阅，并核对实际入口、账号 UUID 和设备配额占用。
+- `php vendor/bin/phpunit --filter DeviceTrust` 可跑接口、签名、快照、重传、归属及对账测试。PHP 需 SQLite PDO 和 Ed25519 支持。联合例程位于 `tests/Feature/DeviceTrustHandshakeTest.php`，使用两个账号、两台安装和一台节点，涵盖挑战、首次等待、确认下发、重复上报以及旧计费倍率。
+- 可设置 `DEVICE_TRUST_V2NODE_BINARY` 指向测试夹具注明 SHA-256 的 Windows V2Node v0.4.6 二进制，并安装 Node.js，以运行回环传输验收。夹具通过旧节点协议适配器连接真实核心，验证两份标准 VLESS 凭证可区分用量。新版 V2Node 对上述三条 API 的原生加载与上报仍需单独联调。
+- App Agent 可从挑战签名和 202 重试开始接入测试构建；V2Node Agent 可从附加用户清单、ACK 与持久化增量开始。当前线上包保持原来的认证、统计与入口下发。生产切换须另验旧 1.3.5 及更早实包、1.3.6 原机升级/新装、站点实际协议、额度共享、评分/缓存隔离以及回滚。
+
+### 2026-12-07 本地验证记录
+
+| 场景 | 结果 |
+| --- | --- |
+| 仓库 PHPUnit Unit + Feature | Windows、PHP 8.3、隔离 Redis、SQLite、启用 V2Node v0.4.6 回环测试，198 项、1577 条断言通过，无跳过。 |
+| 旧 App 与后台 | 关闭试点，在全新 MySQL 8.4.3 库导入站点基表后运行 AppSmartRouteSmoke，117 项通过。SmartRoute 后台操作 JS 回归 5 项通过。 |
+| 并发写入 | MySQL 8.4.3，14 个独立 PHP 进程，覆盖同批重送、跨批重送及相同样本 ID 内容冲突。最终 3 条唯一用量，上行 678、下行 963 字节。 |
+| 标准协议互通 | 本机 Windows 原版 V2Node 核心经适配器接收同账号两份 VLESS 凭证，两路各收发 8192、12288 字节，可分别归属。原版节点不会调用新 ACK 或 usage。 |
