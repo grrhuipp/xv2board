@@ -21,3 +21,7 @@
 ### 面板验收
 
 在 Laravel HTTP 内核中，对同一设备登记两个测试账号、写入节点使用证据，重装使用新安装公钥。确认节点换代后，返回了 L3 专用端口；提高门槛后返回 L2。临时限级中的同一设备重装继续是 L0，限级解除后按当前记录返回 L2。将评估时间推到最后一次使用 91 天以后，设备仍匹配原 DVE，实际下发已回到 L0。另一个标识在同账号下只拿到 L0。该用例使用合成系统标识。[签名配置和节点确认用例](../../tests/Feature/DeviceTrustHandshakeTest.php) · [首次登记、名额与撤销用例](../../tests/Feature/DeviceTrustHardwareTest.php)
+
+旧版迁移用例使用一个已满的账号席位。旧安装完成双签迁移后登记安卓标识，原有两天历史与一天节点记录合计达到 L2。重装换钥后仍占同一行席位，并在节点确认后直接领到 L2 专用入口。账号显式解绑后，再次匹配同一标识也无法领取配置。[旧版原席位迁移用例](../../tests/Feature/DeviceTrustMigrationTest.php)
+
+另在独立 MySQL 8.4.3 中重复验证了两个满额账号同时换绑，只接受一次换代，并保留换代前合法迟报的流量。面板全量 PHPUnit 共通过 243 项、2,585 条断言；关闭试点后的原 App 兼容检查通过 117 项，JavaScript 回归通过 5 项。[MySQL 并发用例](../../tests/Integration/DeviceTrustHardwareRace.php)
