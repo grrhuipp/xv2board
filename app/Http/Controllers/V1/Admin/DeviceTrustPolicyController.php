@@ -104,7 +104,7 @@ final class DeviceTrustPolicyController extends Controller
         }
         $device = DeviceHardwareIdentityService::identityForDevice($lookup);
         if (!$device) {
-            throw new HttpException(404, '找不到已验证的硬件设备码');
+            throw new HttpException(404, '找不到已登记的设备码');
         }
         return $device;
     }

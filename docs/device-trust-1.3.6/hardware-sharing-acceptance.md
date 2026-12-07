@@ -1,5 +1,7 @@
 # 硬件身份恢复与节点凭证共享验收
 
+本页记录 12 月 7 日独立硬件证明方案的结果。12 月 8 日新增的安卓系统标识快速恢复有独立的契约和验收记录，见[普通安卓重装恢复](android-ssaid-recovery.md)。
+
 验收覆盖隔离的 XV2B、Windows、Android 和 V2Node，节点协议为 VLESS/TCP。正式 App 认证沿用现网流程。本次新增的硬件登记和来源上报各有独立开关，均默认关闭。iOS 和 macOS 留待 Mac 端单独验收。
 
 App 的本地交付分支为 `codex/device-trust-pilot-136`，提交 `b24a32e`，Flutter 全量回归通过 1,052 项，跳过 10 项。V2Node 的本地分支为 `codex/source-activity-rotation`，验收文档提交 `7cc514d`。下文分别列出各项实测采用的冻结版本。
