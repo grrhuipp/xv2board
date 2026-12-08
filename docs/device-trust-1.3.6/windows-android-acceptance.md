@@ -8,7 +8,7 @@ App 修复提交 `c7bd30c`，本轮使用后续 +99 测试构建 `23674e4`。原
 
 同包代理核心分别使用两份实际签发的配置完成 TLS 回显。A 的业务回显为 65,537 字节，节点记录上行 65,632、下行 65,777 字节。B 的业务回显为 131,073 字节，节点记录上行 131,168、下行 131,313 字节。两个节点的原始账号增量合计上行 196,800、下行 197,090 字节。此轮使用普通界面领取配置和独立回环核心转发。系统代理与 TUN 按钮另在专用 Windows 客体测试，套餐结算另见账务验收记录。
 
-联调机记录 `normal-release-136/windows-two-install-compat/host-verification.json` 汇总了两个窗口的实际界面文字、两份活跃凭证和 80 条真实用量样本，SHA-256 为 `b54295275886ac706d31bd2800f64008a13459322a13d84a2978fada2c56f8a4`。面板账号格式的三组 HTTP 对照保存在 `normal-release-136/panel-account-uuid-15bf2f7/`。
+联调机最终记录为 `normal-release-136/windows-two-install-compat/two-install-result.json`，SHA-256 为 `fecaeb9e2b0d120d1ce86938ad497df40ad6501354ede6b51ce1193e5bc86dfe`。与同目录的 `host-verification.json` 逐项核对，A 的 30 条和 B 的 50 条样本对应各自节点与父账号的字节计数。结束时两个测试窗口及其核心均已退出，临时会话和私钥文件已清理，宿主 WinINET 设置指纹与测试前一致。面板账号格式的三组 HTTP 对照保存在 `normal-release-136/panel-account-uuid-15bf2f7/`。
 
 ## 正式 +98 已登录覆盖与 Windows 发布核心
 
