@@ -118,11 +118,7 @@ final class DeviceTrustLegacyCompatibilityTest extends TestCase
         self::assertStringNotContainsString($private, json_encode([$login, $registration, $ordinary]));
         self::assertStringNotContainsString($private, openssl_decrypt($cipher, 'aes-128-cbc', self::AES_KEY, 0, self::AES_IV));
 
-        DB::unprepared('CREATE TABLE v2_sr_provider_grants
-            (id INTEGER PRIMARY KEY, grant_id TEXT, user_id INTEGER, device_id TEXT, exposure_tier TEXT,
-             provider_package_id INTEGER, max_fetch_count INTEGER, fetched_count INTEGER, last_fetched_at INTEGER,
-             expires_at INTEGER, status TEXT, created_at INTEGER, updated_at INTEGER);
-            CREATE TABLE v2_sr_provider_packages (id INTEGER PRIMARY KEY, exposure_tier TEXT, enabled INTEGER,
+        DB::unprepared('CREATE TABLE v2_sr_provider_packages (id INTEGER PRIMARY KEY, exposure_tier TEXT, enabled INTEGER,
              payload TEXT, updated_at INTEGER);
             ALTER TABLE v2_sr_device_profiles ADD COLUMN exposure_tier_override TEXT;');
         $keys = sodium_crypto_sign_keypair();
@@ -135,28 +131,83 @@ final class DeviceTrustLegacyCompatibilityTest extends TestCase
             'payload' => Yaml::dump(['rules' => [$rule]]), 'updated_at' => time()]);
         Cache::store('array')->flush();
         config(['smartroute.provider.require_device_signature' => 1]);
-        $post = function (string $suffix, array $body) use ($keys) {
-            $path = 'api/v1/' . AppClientSettings::path() . '/smart-route/' . $suffix;
-            $hash = hash('sha256', json_encode($body));
-            $timestamp = (string)time();
-            $nonce = bin2hex(random_bytes(16));
-            $signed = implode("\n", ['POST', $path, $hash, $timestamp, $nonce, self::DEVICE]);
-            return $this->postJson('/' . $path, $body, [
-                'Authorization' => self::TOKEN, 'User-Agent' => 'V2Board/1.3.5', 'X-Device-Id' => self::DEVICE,
-                'X-Timestamp' => $timestamp, 'X-Nonce' => $nonce, 'X-Body-Sha256' => $hash,
-                'X-Device-Signature' => base64_encode(sodium_crypto_sign_detached($signed, sodium_crypto_sign_secretkey($keys))),
-            ])->assertOk()->assertJsonPath('code', 0);
-        };
-        $manifest = $post('manifest/resolve', ['network_type' => 'wifi', 'app_version' => '1.3.5'])
+        $manifest = $this->signedPost('manifest/resolve', ['network_type' => 'wifi', 'app_version' => '1.3.5'], $keys)
+            ->assertOk()->assertJsonPath('code', 0)
             ->assertJsonPath('data.visible_nodes.0.ingress_host', 'old-app-tier.example.test');
         self::assertStringNotContainsString($private, $manifest->getContent());
         config(['smartroute.provider.payload_encoding' => 'gzip+base64']);
-        $provider = $post('provider/fetch', ['grant_id' => $manifest->json('data.provider_grant.grant_id')])
+        $provider = $this->signedPost('provider/fetch', ['grant_id' => $manifest->json('data.provider_grant.grant_id')], $keys)
+            ->assertOk()->assertJsonPath('code', 0)
             ->assertJsonPath('data.encoding', 'gzip+base64');
         $decoded = gzdecode(base64_decode($provider->json('data.payload'), true));
         self::assertSame([$rule], Yaml::parse($decoded)['rules']);
         self::assertStringNotContainsString($private, $decoded);
         self::assertStringNotContainsString($private, $provider->getContent());
+    }
+
+    public function testSignedManifestRefreshUpdatesTheExistingDeviceVersionAfterAnUpgrade(): void
+    {
+        $profile = DB::table('v2_sr_device_profiles')->where('user_id', 7)->where('device_id', self::DEVICE);
+        $seat = DB::table('v2_user_devices')->where('user_id', 7)->first();
+        DB::statement('ALTER TABLE v2_sr_device_profiles ADD COLUMN behavior_score INTEGER');
+        $profile->update(['behavior_score' => 72]);
+        $keys = sodium_crypto_sign_keypair();
+        $this->signedPost('device/register', [
+            'device_id' => self::DEVICE, 'install_id' => self::INSTALL, 'platform' => 'android',
+            'network_type' => 'wifi', 'app_version' => '1.3.5',
+            'public_key' => base64_encode(sodium_crypto_sign_publickey($keys)),
+        ], $keys)->assertOk()->assertJsonPath('code', 0);
+        $before = (clone $profile)->first();
+        self::assertSame('1.3.5', $before->app_version);
+
+        config(['smartroute.provider.require_device_signature' => 1, 'smartroute.performance.device_touch_throttle_enabled' => 1]);
+        $route = 'manifest/resolve';
+        $refresh = ['network_type' => 'wifi', 'app_version' => '1.3.6'];
+        $this->signedPost($route, $refresh, sodium_crypto_sign_keypair())->assertForbidden();
+        DB::table('v2_user')->insert(['id' => 8, 'token' => 'other-test-account', 'banned' => 0]);
+        $this->signedPost($route, $refresh, $keys, 'other-test-account')->assertForbidden()
+            ->assertJsonPath('code', 'resource.ownership_mismatch');
+        foreach (['', str_repeat('x', 21)] as $invalidVersion) {
+            $this->signedPost($route, ['network_type' => 'wifi', 'app_version' => $invalidVersion], $keys)
+                ->assertStatus(422);
+        }
+        DB::statement('ALTER TABLE v2_sr_provider_grants RENAME TO unavailable_provider_grants');
+        $this->signedPost($route, $refresh, $keys)->assertStatus(503);
+        DB::statement('ALTER TABLE unavailable_provider_grants RENAME TO v2_sr_provider_grants');
+        self::assertSame('1.3.5', (clone $profile)->value('app_version'));
+        $this->signedPost($route, ['network_type' => 'wifi', 'app_version' => '1.3.5'], $keys)
+            ->assertOk()->assertJsonPath('code', 0);
+        self::assertTrue(Cache::has('sr:device_touch:' . self::DEVICE));
+        $this->signedPost($route, $refresh, $keys)->assertOk()
+            ->assertJsonPath('data.trust_level', 'trusted')->assertJsonPath('data.behavior_score', 72);
+        $after = (clone $profile)->first();
+        self::assertSame('1.3.6', $after->app_version);
+        foreach (['id', 'install_id', 'public_key', 'status', 'created_at', 'trust_level', 'exposure_tier', 'behavior_score'] as $field) {
+            self::assertSame($before->$field, $after->$field, $field);
+        }
+        self::assertEquals($seat, DB::table('v2_user_devices')->where('user_id', 7)->sole());
+        DB::connection()->enableQueryLog();
+        $this->signedPost($route, $refresh, $keys)->assertOk()->assertJsonPath('code', 0);
+        $writes = array_filter(DB::connection()->getQueryLog(), static fn($q) =>
+            stripos($q['query'], 'update "v2_sr_device_profiles"') !== false);
+        self::assertCount(0, $writes);
+        $profile->update(['status' => 0]);
+        $this->signedPost($route, ['network_type' => 'wifi', 'app_version' => '1.3.7'], $keys)->assertForbidden();
+        self::assertSame('1.3.6', $profile->value('app_version'));
+    }
+
+    private function signedPost(string $suffix, array $body, string $keys, string $token = self::TOKEN)
+    {
+        $path = 'api/v1/' . AppClientSettings::path() . '/smart-route/' . $suffix;
+        $hash = hash('sha256', json_encode($body));
+        $timestamp = (string)time();
+        $nonce = bin2hex(random_bytes(16));
+        $signed = implode("\n", ['POST', $path, $hash, $timestamp, $nonce, self::DEVICE]);
+        return $this->postJson('/' . $path, $body, [
+            'Authorization' => $token, 'User-Agent' => 'V2Board/' . ($body['app_version'] ?? '1.3.5'),
+            'X-Device-Id' => self::DEVICE, 'X-Timestamp' => $timestamp, 'X-Nonce' => $nonce, 'X-Body-Sha256' => $hash,
+            'X-Device-Signature' => base64_encode(sodium_crypto_sign_detached($signed, sodium_crypto_sign_secretkey($keys))),
+        ]);
     }
 
     private function runLegacyClient(bool $pilot, bool $tryChallenge): array
@@ -238,6 +289,9 @@ final class DeviceTrustLegacyCompatibilityTest extends TestCase
                 os_version TEXT, device_model TEXT, public_key TEXT, client_capabilities TEXT, environment_class TEXT,
                 first_network_type TEXT, last_network_type TEXT, last_active_at INTEGER, last_ip TEXT, last_client_ip TEXT,
                 last_request_ip TEXT, last_ip_source TEXT, last_client_ip_at INTEGER, created_at INTEGER, updated_at INTEGER);
+            CREATE TABLE v2_sr_provider_grants (id INTEGER PRIMARY KEY, grant_id TEXT, user_id INTEGER, device_id TEXT,
+                exposure_tier TEXT, provider_package_id INTEGER, max_fetch_count INTEGER, fetched_count INTEGER,
+                last_fetched_at INTEGER, expires_at INTEGER, status TEXT, created_at INTEGER, updated_at INTEGER);
             CREATE TABLE v2_sr_ingress_map (status INTEGER, server_type TEXT, server_id INTEGER, exposure_tier TEXT,
                 ingress_host TEXT, ingress_port INTEGER);
             CREATE TABLE v2_server_v2node (id INTEGER PRIMARY KEY, sort INTEGER, show INTEGER, group_id TEXT,

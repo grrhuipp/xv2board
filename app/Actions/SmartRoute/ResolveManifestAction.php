@@ -21,8 +21,6 @@ use Illuminate\Support\Facades\Log;
 /**
  * SmartRoute Manifest 解析编排（POST /manifest/resolve）。
  *
- * 收编原 SmartRouteClientController::manifestResolve 及其私有辅助
- * touchDeviceIfNeeded / touchDevice 的业务编排，逐字搬移，行为零变化。
  * 控制器负责入参校验、用户/设备解析与响应返回，本 Action 仅负责服务调用编排。
  */
 class ResolveManifestAction
@@ -62,10 +60,23 @@ class ResolveManifestAction
             $metrics->recordManifestLatency((microtime(true) - $startedAt) * 1000);
             // 成功即刷新 last-good，供后续构建异常时降级复用。
             $resilience->rememberManifest((int)$user->id, (string)$device->device_id, (string)$networkType, $manifest);
-            return ApiResponse::srSuccess($manifest);
+            $response = ApiResponse::srSuccess($manifest);
         } catch (\Throwable $e) {
-            return $this->degradeOrFail($resilience, $metrics, $user, $device, $networkType, $e);
+            $response = $this->degradeOrFail($resilience, $metrics, $user, $device, $networkType, $e);
         }
+        $appVersion = $request->input('app_version');
+        if ($response->isSuccessful() && $device->app_version !== $appVersion) {
+            // 升级后客户端可以沿用注册，版本变化应独立于活跃时间的写入节流。
+            try {
+                $device->newQuery()->whereKey($device->getKey())
+                    ->where('user_id', $user->id)->where('status', 1)
+                    ->where('app_version', $device->app_version)
+                    ->update(['app_version' => $appVersion]);
+            } catch (\Throwable $e) {
+                Log::warning('[SmartRoute][manifest] device_version update failed: ' . $e->getMessage());
+            }
+        }
+        return $response;
     }
 
     /**
