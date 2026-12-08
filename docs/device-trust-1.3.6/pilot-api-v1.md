@@ -4,6 +4,19 @@
 
 适用对象是待发 App 1.3.6 和 V2Node 的开发者。本轮在独立测试站上打通一台 VLESS/TCP 节点，使用合成账号和 L0 测试入口。试点接口均使用 POST、JSON，返回 private/no-store。旧 App 的登录、设备名额、SmartRoute、普通 SUB、UniProxy 继续由各自原接口处理。切换生产认证、停收旧 App 上报及等级迁移需要另行联合验收。
 
+## 普通 App 的新账号注册
+
+在「App 管理 → 行为评级」调整注册模式、滚动窗口和每个已验证安装可成功创建的账号数。新站初始关闭，预填上限 3 个、窗口 1,440 分钟。兼容模式接受旧 App 的原注册请求，对新版签名注册执行上限。强制模式要求所有通过 App 注册接口新建账号的请求提供证明。网页和兑换注册继续执行 Passport 自身规则。三种模式均不改变登录、切换账号、设备席位和第三方订阅。申请挑战、密码或邀请码校验失败均不占次数。
+
+启用前需执行 `2026_12_08_000001_create_device_registration_limits.php` 和 `2026_12_08_000002_create_device_registration_settings.php`。未保存管理设置时读取 `DEVICE_TRUST_REGISTRATION_MODE`、`DEVICE_TRUST_REGISTRATION_MAX_ACCOUNTS` 及 `DEVICE_TRUST_REGISTRATION_WINDOW_MINUTES`；全站设备试点开关关闭时，注册限额随之关闭。
+
+1. 从原 App `GET /api/v1/{App路径}/config` 读取 `data.registration_proof`。启用时为 `{"version":1,"mode":"compatible"}` 或 `{"version":1,"mode":"required"}`。关闭时省略该字段。临时读不到策略时返回模式 `unavailable`，客户端保留其他 App 功能，并暂停新注册。
+2. 在已确认的站点向 `POST /api/v1/{App路径}/device-trust/registration/challenge` 提交与注册时一致的 `email` 和标准 Base64 编码的 32 字节 Ed25519 安装公钥 `public_key`。成功响应含 `code=ok` 及 `data.challenge`、`data.message`、`data.expires_at`。挑战有效期为 120 秒。
+3. 消息包含六行，以单个 LF 相连，末尾没有换行。各行依次为 `XV2B-APP-REGISTER-V1`、站点摘要、邮箱摘要、公钥摘要、64 位小写十六进制随机数、十进制 Unix 到期秒数。摘要均采用 SHA-256 和小写十六进制。邮箱按提交文本的 UTF-8 字节计算，保留大小写，公钥按解码后的 32 字节计算。站点显式配置 `device_trust_hardware.site_id` 时对前缀 `id`、一个零字节及该标识求摘要，否则使用前缀 `url`、一个零字节及移除末尾斜杠的面板 `app.url`。客户端核对来源、用途和消息内容后用本机私钥签名。
+4. 在正常 App 注册请求上附加 `registration_proof` 对象，其中 `challenge` 为原挑战令牌，`public_key` 为同一公钥，`signature` 为 64 字节签名的标准 Base64 编码。注册成功仍返回原 App 的 `status=1`。挑战仍有效时，已成功的同一证明再次提交返回 409；新请求触及上限返回 429 与 `Retry-After` 秒数。无效或过期证明返回 422，已被替换的安装钥返回 403。失败后不得无提示去掉签名重试。
+
+面板依据私钥持有证明计数。尚无已认证硬件映射的安装按公钥指纹独立计算。新钥经站内既有恢复流程归到原设备后，按该硬件身份下历代安装钥在窗口内的成功记录合并计算。清除应用数据后重新生成、又尚未与原设备关联的密钥可能被当作新安装。公开 DVE、账号 UUID 和请求 IP 都不能代替持钥证明。
+
 ## 普通 App 的账号准入
 
 已登录 App 在允许启用设备凭证的站点向 `POST /api/v1/{App路径}/device-trust/admission` 发送 `Authorization` 和空 JSON 对象 `{}`。面板从已认证会话读取账号。查询可以在读取设备标识或生成安装公钥之前调用，重试不创建席位、挑战或节点凭证。

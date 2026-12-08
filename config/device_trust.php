@@ -11,6 +11,9 @@ return [
     'legacy_history_ceiling' => (int)env('DEVICE_TRUST_LEGACY_HISTORY_CEILING', 1),
     'daily_cache' => env('DEVICE_TRUST_DAILY_CACHE', true) === true,
     'enabled' => env('DEVICE_TRUST_ENABLED', false) === true,
+    'registration_mode' => env('DEVICE_TRUST_REGISTRATION_MODE', 'off'),
+    'registration_max_accounts' => (int)env('DEVICE_TRUST_REGISTRATION_MAX_ACCOUNTS', 3),
+    'registration_window_minutes' => (int)env('DEVICE_TRUST_REGISTRATION_WINDOW_MINUTES', 1440),
     'test_user_ids' => array_values(array_unique(array_map('intval', array_filter(
         array_map('trim', $ids),
         static fn ($id) => ctype_digit($id) && (int)$id > 0

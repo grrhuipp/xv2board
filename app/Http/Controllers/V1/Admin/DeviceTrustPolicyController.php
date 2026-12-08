@@ -10,6 +10,7 @@ use App\Services\DeviceTrust\DeviceSourceRiskService;
 use App\Services\DeviceTrust\DeviceTrustPolicyService;
 use App\Services\DeviceTrust\InstallRatingService;
 use App\Services\DeviceTrust\InstallRestrictionService;
+use App\Services\DeviceTrust\RegistrationPolicy;
 use App\Services\DeviceTrust\SourceRiskSettings;
 use App\Support\ApiResponse;
 use Illuminate\Http\Request;
@@ -52,6 +53,28 @@ final class DeviceTrustPolicyController extends Controller
     {
         abort_unless(config('device_trust_sources.enabled') === true, 404);
         return ApiResponse::adminData($settings->snapshot());
+    }
+
+    public function registrationSettings()
+    {
+        return ApiResponse::adminData(RegistrationPolicy::snapshot());
+    }
+
+    public function saveRegistrationSettings(Request $request)
+    {
+        $revision = $request->input('revision');
+        $settings = $request->input('settings');
+        if (!is_int($revision) || $revision < 0 || !is_array($settings)) {
+            return ApiResponse::adminError('请提交读取到的修订号和完整的安装注册设置', 422);
+        }
+        try {
+            return ApiResponse::adminData(RegistrationPolicy::save($settings, $revision));
+        } catch (HttpException $e) {
+            return ApiResponse::adminError($e->getMessage(), $e->getStatusCode());
+        } catch (\PDOException $e) {
+            report($e);
+            return ApiResponse::adminError('暂时无法保存安装注册设置', 503);
+        }
     }
 
     public function saveSourceSettings(Request $request, SourceRiskSettings $settings)

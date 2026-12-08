@@ -10,6 +10,10 @@ final class DeviceTrustPilotRoute
 {
     public function map(Registrar $router)
     {
+        $router->post(AppClientSettings::path() . '/device-trust/registration/challenge',
+            'V1\DeviceTrust\InstallRegistrationController@challenge')
+            ->middleware([DeviceTrustPilotEnabled::class, 'throttle:30,1,device-registration']);
+
         $router->group([
             'prefix' => AppClientSettings::path() . '/device-trust',
             'middleware' => [DeviceTrustPilotEnabled::class, 'smart_route_auth'],

@@ -17,7 +17,7 @@
     </style>
 </head>
 <body>
-<main class="policy" x-data="deviceTrustPolicy()" x-init="load(); @if($source_enabled) loadSourceSettings() @endif">
+<main class="policy" x-data="deviceTrustPolicy()" x-init="load(); loadRegistrationSettings(); @if($source_enabled) loadSourceSettings() @endif">
     <a href="/{{$secure_path}}/smart-route#upgrade">← 返回 App 行为评级</a>
     <h1>安装设备试点评级</h1>
     <p>评级依照节点上报的真实使用记录。门槛修改立即用于下一次评估，分组和计分口径修改从新规则生效起使用。</p>
@@ -86,6 +86,24 @@
         </div>
         </fieldset>
     </form></template>
+    <section class="card">
+        <h2>同一安装注册新账号</h2>
+        <p>按滚动时间窗口计算同一安装成功创建的 App 账号数。兼容模式允许旧 App 照常注册；强制模式下，注册新账号需要支持安装签名的 App。已有账号登录、网页注册和套餐设备名额各自沿用原规则。</p>
+        <button type="button" class="btn-back" :disabled="registrationBusy" @click="loadRegistrationSettings()">重新读取注册设置</button>
+        <p role="status" aria-live="polite" x-text="registrationStatus"></p>
+        <template x-if="registrationPolicy"><form @submit.prevent="saveRegistrationSettings()">
+            <fieldset class="row" :disabled="registrationBusy" style="border:0;padding:0">
+                <label>新账号注册模式<select required x-model="registrationPolicy.settings.mode">
+                    <option value="off">关闭安装注册限频</option>
+                    <option value="compatible">兼容 · 仅对带安装签名的注册限频</option>
+                    <option value="required">强制 · 所有 App 新注册均需安装签名</option>
+                </select></label>
+                <label>每个安装最多注册账号数<input type="number" required min="1" max="1000" step="1" x-model.number="registrationPolicy.settings.max_accounts"></label>
+                <label>滚动窗口（分钟）<input type="number" required min="1" max="129600" step="1" x-model.number="registrationPolicy.settings.window_minutes"></label>
+                <button type="submit" class="btn-primary">保存注册设置</button>
+            </fieldset>
+        </form></template>
+    </section>
     @if($source_enabled)
     <section class="card">
         <h2>节点凭证共享</h2>
@@ -138,6 +156,7 @@ function deviceTrustPolicy() {
         securePath: @json($secure_path), settings:null, revision:0, ruleVersion:1, status:'正在读取…',
         busy:false, tiers:['L1','L2','L3'], install:'', checking:false, rating:null, ratingStatus:'', reason:'', until:'',
         sourcePolicy:null, sourceBusy:false, sourceStatus:'',
+        registrationPolicy:null, registrationBusy:false, registrationStatus:'',
         columns:[{key:'days',name:'使用日',max:366},{key:'services',name:'服务数',max:1000000},
             {key:'bytes',name:'流量字节',max:9007199254740991},{key:'active_seconds',name:'活跃秒数',max:31622400}],
         lines(text) { return text.split(/[\r\n,，]+/).map(s=>s.trim()).filter(Boolean); },
@@ -188,6 +207,20 @@ function deviceTrustPolicy() {
             try { this.sourcePolicy=await this.api('source-settings'); }
             catch(e){ this.sourceStatus=e.message; }
             finally { this.sourceBusy=false; }
+        },
+        async loadRegistrationSettings() {
+            this.registrationBusy=true;
+            try { this.registrationPolicy=await this.api('registration-settings'); this.registrationStatus=''; }
+            catch(e){ this.registrationStatus=e.message; }
+            finally { this.registrationBusy=false; }
+        },
+        async saveRegistrationSettings() {
+            this.registrationBusy=true;
+            try {
+                this.registrationPolicy=await this.api('registration-settings',this.registrationPolicy);
+                this.registrationStatus='安装注册设置已保存，修订 '+this.registrationPolicy.revision+'。';
+            } catch(e){ this.registrationStatus=e.message; }
+            finally { this.registrationBusy=false; }
         },
         async saveSourceSettings() {
             this.sourceBusy=true;
