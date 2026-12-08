@@ -169,11 +169,14 @@ class NodeCredentialService
         $leases = DB::table(self::GRANTS)->where('credential_id', $credentialId)->where('generation', $generation)
             ->where('applied_at', '<=', $now)->where('lease_until', '>', $now)
             ->whereIn('node_id', array_keys($nodes))->orderBy('node_id')->pluck('lease_until', 'node_id');
+        if ($leases->isEmpty()) {
+            return [];
+        }
+        $candidates = ServerV2node::where('protocol', 'vless')->whereIntegerInRaw('id', $leases->keys())->orderBy('id')->get();
         $ready = [];
-        foreach ($leases as $id => $until) {
-            $node = ServerV2node::where('protocol', 'vless')->find($id);
-            if ($node && $this->eligible($node)->where('c.id', $credentialId)->where('c.generation', $generation)->exists()) {
-                $node->setAttribute('pilot_lease_until', (int)$until);
+        foreach ($candidates as $node) {
+            if ($this->eligible($node)->where('c.id', $credentialId)->where('c.generation', $generation)->exists()) {
+                $node->setAttribute('pilot_lease_until', (int)$leases[$node->id]);
                 $ready[] = $node;
             }
         }

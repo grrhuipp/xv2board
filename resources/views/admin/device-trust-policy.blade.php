@@ -14,6 +14,8 @@
         .policy input[type=number]{width:9rem}.policy .scroll{overflow-x:auto}.policy th,.policy td{text-align:left;padding:.35rem}
         .policy .item{border-top:1px solid #dbe3ed;padding:.75rem 0}.policy .message{white-space:pre-wrap}.policy button:disabled{opacity:.55}
         .policy pre{white-space:pre-wrap;overflow-wrap:anywhere}
+        .policy .preview-table{border-collapse:collapse;table-layout:fixed;width:100%;max-width:40rem}
+        .preview-table th:first-child{width:3rem}.preview-table td,.preview-table th{border-bottom:1px solid #dbe3ed;vertical-align:top}
     </style>
 </head>
 <body>
@@ -24,7 +26,7 @@
     <div class="message" role="status" aria-live="polite" x-text="status"></div>
     <noscript>请启用 JavaScript 以读取管理员设置。</noscript>
     <template x-if="settings">
-    <form @submit.prevent="save()">
+    <form x-ref="policyDraft" @submit.prevent="save()" @input="if ($event.target.matches('textarea')) invalidatePreview()">
         <fieldset :disabled="busy" style="border:0;padding:0">
         <section class="card">
             <h2>评估范围</h2>
@@ -48,7 +50,7 @@
                 </tr></template>
             </tbody></table></div>
         </section>
-        <section class="card">
+        <section class="card" x-data="deviceTrustGroupOrder()" x-init="$watch('settings.groups', () => clearOrder())" @input="clearOrder()">
             <h2>服务分组与灰名单</h2>
             <p>同组域名和 IP 按一个服务统计。域名匹配其子域，多个规则命中时取最长匹配。权重填 0 即加入零计分灰名单。</p>
             <p>域名和 IP 可以换行或用逗号分隔。国际化域名请填 Punycode，例如 xn--bcher-kva.example。</p>
@@ -65,6 +67,13 @@
                 </div>
             </div></template>
             <button type="button" class="btn-back" @click="settings.groups.push({name:'',key:'',weight_percent:100,domains:[],ips:[]})">添加服务分组</button>
+            <button type="button" class="btn-back" :disabled="checkingOrder" @click="checkOrder()">预览规则命中顺序</button>
+            <p role="status" aria-live="polite" x-show="orderStatus" x-text="orderStatus"></p>
+            <template x-if="orderPairs.length"><ul>
+                <template x-for="pair in orderPairs" :key="pair.first.domain"><li>
+                    <span x-text="formatRule(pair.first)"></span> 优先于 <span x-text="formatRule(pair.then)"></span>
+                </li></template>
+            </ul></template>
         </section>
         <section class="card">
             <h2>试点入口</h2>
@@ -81,6 +90,7 @@
         </section>
         <div class="row">
             <button type="submit" class="btn-primary">保存设置</button>
+            <a href="#install-rating">保存前预览单个安装</a>
             <button type="button" class="btn-back" @click="load()">重新读取</button>
             <small x-text="'设置修订 '+revision+' · 分类版本 '+ruleVersion"></small>
         </div>
@@ -118,12 +128,34 @@
         </fieldset></form></template>
     </section>
     @endif
-    <section class="card" x-show="settings" x-cloak>
+    <section class="card" id="install-rating" x-show="settings" x-cloak>
         <h2>查看安装评级</h2>
-        <form class="row" @submit.prevent="lookup()">
-            <label style="width:32rem">安装指纹或 DVE 设备码<input required pattern="(DVE_)?[a-f0-9]{64}" maxlength="68" x-model="install" :disabled="checking" @input="rating=null; ratingStatus=''"></label>
-            <button class="btn-back" :disabled="checking">查看评级</button>
+        <form class="row" @submit.prevent="$event.submitter?.value === 'preview' ? previewDraft() : lookup()">
+            <label style="width:32rem">安装指纹或 DVE 设备码<input required pattern="(DVE_)?[a-f0-9]{64}" maxlength="68" x-model="install" :disabled="checking" @input="rating=null; ratingStatus=''; invalidatePreview()"></label>
+            <button type="submit" class="btn-back" :disabled="checking">查看评级</button>
+            <button type="submit" value="preview" class="btn-back" :disabled="busy || checking || previewPending">预览草案评级</button>
         </form>
+        <p>历史用量按采集时的分组和权重计算。保存设置后，下次评估会使用新门槛。</p>
+        <p role="status" aria-live="polite" x-text="previewStatus"></p>
+        <template x-if="comparison"><div>
+            <h3>单安装评级预览</h3>
+            <p x-text="'基于修订 '+comparison.revision+' · '+new Date(comparison.current.evaluated_at*1000).toLocaleString()"></p>
+            <div class="scroll"><table class="preview-table">
+                <thead><tr><th scope="col">等级</th>
+                    <th scope="col" x-text="'现行设置 · '+comparison.current.tier"></th>
+                    <th scope="col" x-text="'未保存草案 · '+comparison.preview.tier"></th>
+                </tr></thead>
+                <tbody><template x-for="tier in tiers" :key="tier"><tr>
+                    <th scope="row" x-text="tier"></th>
+                    <template x-for="side in ['current','preview']" :key="side"><td>
+                        <span x-text="explain(comparison[side],tier,false)"></span>
+                        <template x-if="shortfalls(comparison[side].levels[tier])"><div>
+                            <small x-text="shortfalls(comparison[side].levels[tier])"></small>
+                        </div></template>
+                    </td></template>
+                </tr></template></tbody>
+            </table></div>
+        </div></template>
         <p role="status" x-text="ratingStatus"></p>
         <template x-if="rating"><div>
             <p><strong x-text="'当前等级 '+rating.tier"></strong> <span x-text="' · 最近 '+rating.window_days+' 天'"></span></p>
@@ -151,25 +183,57 @@
     </section>
 </main>
 <script>
+function deviceTrustGroupOrder() {
+    return {
+        orderPairs:[], orderStatus:'', orderRequest:0, checkingOrder:false,
+        clearOrder() {
+            this.orderRequest++;
+            this.checkingOrder=false;
+            this.orderPairs=[];
+            this.orderStatus='';
+        },
+        formatRule(rule) { return rule.domain+'（'+rule.group+'，权重 '+rule.weight_percent+'%）'; },
+        async checkOrder() {
+            this.clearOrder();
+            const request=this.orderRequest;
+            this.checkingOrder=true;
+            try {
+                const result=await this.api('policy/group-precedence',{groups:this.settings.groups});
+                if (request!==this.orderRequest) return;
+                this.orderPairs=result.overlaps;
+                this.orderStatus=this.orderPairs.length?'以下域名同时命中多条规则，左侧规则先匹配。':'当前分组之间没有重叠的域名规则。';
+            } catch(e) { if(request===this.orderRequest) this.orderStatus=e.message; }
+            finally { if(request===this.orderRequest) this.checkingOrder=false; }
+        }
+    };
+}
 function deviceTrustPolicy() {
     return {
         securePath: @json($secure_path), settings:null, revision:0, ruleVersion:1, status:'正在读取…',
         busy:false, tiers:['L1','L2','L3'], install:'', checking:false, rating:null, ratingStatus:'', reason:'', until:'',
+        comparison:null, previewPending:false, previewStatus:'', previewRequest:0,
         sourcePolicy:null, sourceBusy:false, sourceStatus:'',
         registrationPolicy:null, registrationBusy:false, registrationStatus:'',
         columns:[{key:'days',name:'使用日',max:366},{key:'services',name:'服务数',max:1000000},
             {key:'bytes',name:'流量字节',max:9007199254740991},{key:'active_seconds',name:'活跃秒数',max:31622400}],
         lines(text) { return text.split(/[\r\n,，]+/).map(s=>s.trim()).filter(Boolean); },
-        explain(rating, tier) {
+        init() {
+            this.$watch('settings', () => this.invalidatePreview());
+        },
+        explain(rating, tier, includeShortfall=true) {
             const level=rating.levels[tier];
             if(!rating.enabled) return '试点评级已关闭';
             if(level.reasons.includes('manual_device_restriction')) return '该安装已被人工限制到 L0';
             if(level.reasons.includes('repeated_credential_sharing')) return '新凭证再次出现异地并发，设备暂限 L0';
             if(!level.enabled) return '该等级已关闭';
             if(level.eligible) return '已符合条件';
-            const missing=this.columns.filter(c=>level.shortfall[c.key]>0)
-                .map(c=>c.name+'还需 '+level.shortfall[c.key]);
-            return missing.length?missing.join('，'):'等待有效使用记录';
+            if(includeShortfall && level.reasons.includes('thresholds_not_met')) return this.shortfalls(level);
+            if(level.reasons.includes('no_effective_usage')) return '等待有效使用记录';
+            return '尚未达到门槛';
+        },
+        shortfalls(level) {
+            return this.columns.filter(c=>level.shortfall[c.key]>0)
+                .map(c=>c.name+'还需 '+level.shortfall[c.key]).join('，');
         },
         async api(path, data) {
             let auth=localStorage.getItem('authorization')||localStorage.getItem('auth_data');
@@ -184,17 +248,51 @@ function deviceTrustPolicy() {
                 body:data===undefined?undefined:JSON.stringify(data)
             });
             const json=await response.json().catch(()=>null);
-            if(!response.ok || !json?.data) throw new Error(json?.message || '读取失败（HTTP '+response.status+'）');
+            if(!response.ok || !json?.data) {
+                const error=new Error(json?.message || '读取失败（HTTP '+response.status+'）');
+                error.status=response.status;
+                throw error;
+            }
             return json.data;
+        },
+        invalidatePreview() {
+            this.previewRequest++;
+            this.previewPending=false; this.comparison=null; this.previewStatus='';
+        },
+        async previewDraft() {
+            if(this.busy || this.checking || this.previewPending || !this.settings) return;
+            this.invalidatePreview();
+            if(!this.$refs.policyDraft.reportValidity()) {
+                this.previewStatus='请先更正评级设置中标出的字段。'; return;
+            }
+            const request=this.previewRequest, revision=this.revision, install=this.install;
+            this.previewPending=true; this.previewStatus='正在比较现行设置和草案…';
+            try {
+                const data=await this.api('install/'+encodeURIComponent(install)+'/rating/preview',{revision,settings:this.settings});
+                if(request!==this.previewRequest) return;
+                if(data.revision!==revision || data.current?.lookup_id!==install || data.preview?.lookup_id!==install) {
+                    throw new Error('预览响应与当前安装或设置修订不符，请重新预览。');
+                }
+                this.comparison=data; this.previewStatus='';
+            } catch(e) {
+                if(request!==this.previewRequest) return;
+                if(e.status===409) this.previewStatus='设置修订已更新。草案仍在本页，请保留所需修改后重新读取设置。';
+                else if(e.status===422) this.previewStatus='草案未通过校验。'+e.message;
+                else this.previewStatus=e.status>=500 ? '预览暂时不可用，请稍后重试。' : e.message;
+            } finally {
+                if(request===this.previewRequest) this.previewPending=false;
+            }
         },
         apply(snapshot) { this.settings=snapshot.settings; this.revision=snapshot.revision; this.ruleVersion=snapshot.rule_version; },
         async load() {
+            this.invalidatePreview();
             this.busy=true;
             try { this.apply(await this.api('policy')); this.status=''; }
             catch(e){ this.status=e.message; }
             finally { this.busy=false; }
         },
         async save() {
+            this.invalidatePreview();
             this.busy=true;
             try {
                 this.apply(await this.api('policy',{revision:this.revision,settings:this.settings}));
@@ -231,6 +329,7 @@ function deviceTrustPolicy() {
             finally { this.sourceBusy=false; }
         },
         async lookup() {
+            this.invalidatePreview();
             this.checking=true; this.rating=null; this.ratingStatus=''; this.reason=''; this.until='';
             try { this.rating=await this.api('install/'+this.install+'/rating'); }
             catch(e){ this.ratingStatus=e.message; }
@@ -244,6 +343,7 @@ function deviceTrustPolicy() {
             const until=restrict && this.until ? Math.floor(new Date(this.until).valueOf()/1000) : null;
             if(until!==null && !(until>Date.now()/1000)) { this.ratingStatus='请选择未来的到期时间。'; return; }
             if(!window.confirm('确认'+(restrict?'将该安装限制到 L0':'解除该安装的人工限级')+'？')) return;
+            this.invalidatePreview();
             this.checking=true;
             try {
                 await this.api('install/restriction',{install_id:id,restricted:restrict,reason:this.reason.trim(),until,revision:this.rating.restriction_revision});

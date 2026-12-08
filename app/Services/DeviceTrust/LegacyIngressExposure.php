@@ -149,7 +149,7 @@ final class LegacyIngressExposure
                 !is_int($entry['port']) || $entry['port'] < 1 || $entry['port'] > 65535) {
                 throw new \UnexpectedValueException();
             }
-            $protected[$entry['host']][$entry['port']] = true;
+            $protected[$this->hostKey($entry['host'])][$entry['port']] = true;
         }
         return $protected;
     }
@@ -161,15 +161,22 @@ final class LegacyIngressExposure
         }
     }
 
+    private function hostKey(string $host): string
+    {
+        $host = strtolower(rtrim(trim($host), '.'));
+        $ip = DeviceTrustPolicyInput::canonicalIp(trim($host, '[]'));
+        if ($ip !== null) {
+            return $ip;
+        }
+        if (preg_match('/[^\x00-\x7f]/', $host)) {
+            return idn_to_ascii($host, IDNA_DEFAULT, INTL_IDNA_VARIANT_UTS46) ?: $host;
+        }
+        return $host;
+    }
+
     private function overlaps(array $protected, $host, $ports): bool
     {
-        $host = strtolower(rtrim(trim((string)$host), '.'));
-        $ip = trim($host, '[]');
-        if (filter_var($ip, FILTER_VALIDATE_IP)) {
-            $host = inet_ntop(inet_pton($ip));
-        } elseif (preg_match('/[^\x00-\x7f]/', $host)) {
-            $host = idn_to_ascii($host, IDNA_DEFAULT, INTL_IDNA_VARIANT_UTS46) ?: $host;
-        }
+        $host = $this->hostKey((string)$host);
         if (!isset($protected[$host])) {
             return false;
         }

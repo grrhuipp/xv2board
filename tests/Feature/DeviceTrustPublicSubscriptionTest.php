@@ -113,6 +113,16 @@ final class DeviceTrustPublicSubscriptionTest extends TestCase
             ['host' => self::PUBLIC_HOST, 'port' => 443],
         ];
         self::assertSame(array_slice($servers, -2), LegacyIngressExposure::active()->filter($servers));
+
+        $policies = app(DeviceTrustPolicyService::class);
+        $snapshot = $policies->adminSettings();
+        $settings = $snapshot['settings'];
+        $settings['entries'][0]['host'] = '::ffff:192.0.2.11';
+        $policies->save($settings, $snapshot['revision']);
+        $distinctPort = ['host' => '192.0.2.11', 'port' => 444];
+        self::assertSame([$distinctPort], LegacyIngressExposure::active()->filter([
+            ['host' => '192.0.2.11', 'port' => 443], $distinctPort,
+        ]));
     }
 
     private function savePolicy(bool $policyEnabled = true, bool $tierEnabled = true): void

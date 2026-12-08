@@ -95,11 +95,18 @@ final class InstallCredentialService
                 throw new HttpException(403, 'credential_revoked');
             }
 
+            $policy = $supportsTiers ? $this->policy->current() : null;
+            $tier = $policy === null ? 'L0' : $this->ratings->evaluate($owner, $policy)['tier'];
+            // Computing the rating can cross an ACK expiry. Check grants after measuring usage.
+            $ready = $this->nodes->readyNodes((int)$credential->id, (int)$credential->generation);
+            if (!$ready) {
+                return $this->pending($install);
+            }
+            $entries = $this->policy->entriesForTier($policy ?? $this->policy->current(), $tier);
             $proxies = [];
             $leases = [];
-            $tier = $supportsTiers ? $this->ratings->evaluate($owner)['tier'] : 'L0';
-            foreach ($this->nodes->readyNodes((int)$credential->id, (int)$credential->generation) as $node) {
-                $proxy = $this->publicProxy($node, $tier);
+            foreach ($ready as $node) {
+                $proxy = $this->publicProxy($node, $entries[$node->id] ?? null);
                 if ($proxy !== null) {
                     $proxies[] = $proxy;
                     $leases[] = (int)$node->pilot_lease_until;
@@ -206,9 +213,8 @@ final class InstallCredentialService
         ]];
     }
 
-    private function publicProxy($node, string $tier): ?array
+    private function publicProxy($node, ?array $entry): ?array
     {
-        $entry = $this->policy->entry((int)$node->id, $tier);
         $host = $entry['host'] ?? null;
         $port = filter_var($entry['port'] ?? null, FILTER_VALIDATE_INT, [
             'options' => ['min_range' => 1, 'max_range' => 65535],

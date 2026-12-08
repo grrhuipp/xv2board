@@ -56,6 +56,31 @@ final class DeviceTrustPolicyInput
         ];
     }
 
+    /** Immediate precedence pairs also describe longer chains without repeating every ancestor. */
+    public function groupPrecedence($draftGroups): array
+    {
+        $rules = [];
+        foreach ($this->groups($draftGroups) as $group) {
+            foreach ($group['domains'] as $domain) {
+                $rules[$domain] = ['domain' => $domain, 'group' => $group['name'],
+                    'weight_percent' => $group['weight_percent']];
+            }
+        }
+        ksort($rules, SORT_STRING);
+        $overlaps = [];
+        foreach ($rules as $domain => $rule) {
+            $parent = $domain;
+            while (($dot = strpos($parent, '.')) !== false) {
+                $parent = substr($parent, $dot + 1);
+                if (isset($rules[$parent])) {
+                    $overlaps[] = ['first' => $rule, 'then' => $rules[$parent]];
+                    break;
+                }
+            }
+        }
+        return $overlaps;
+    }
+
     private function groups($value): array
     {
         $groups = [];
@@ -82,15 +107,16 @@ final class DeviceTrustPolicyInput
             }
             $ips = [];
             foreach ($this->items($group['ips'], 256, 'IP 列表') as $target) {
-                if (!is_string($target) || !filter_var($target, FILTER_VALIDATE_IP)) {
+                $comparisonIp = is_string($target) ? self::canonicalIp($target) : null;
+                if ($comparisonIp === null) {
                     throw new HttpException(422, 'IP 规则需填写一个完整的 IPv4 或 IPv6 地址');
                 }
-                $ip = inet_ntop(inet_pton($target));
-                if (isset($ipOwners[$ip])) {
+                if (isset($ipOwners[$comparisonIp])) {
                     throw new HttpException(422, '同一个 IP 规则只能配置一次');
                 }
-                $ips[] = $ip;
-                $ipOwners[$ip] = true;
+                // Preserve the stored/wire representation so old policies keep their rule version.
+                $ips[] = inet_ntop(inet_pton($target));
+                $ipOwners[$comparisonIp] = true;
             }
             if (!$domains && !$ips) {
                 throw new HttpException(422, '每个分组至少需要一个域名或 IP');
@@ -120,10 +146,8 @@ final class DeviceTrustPolicyInput
                 continue;
             }
             $host = strtolower(rtrim(trim($node['l0_host']), '.'));
-            if (filter_var($host, FILTER_VALIDATE_IP)) {
-                $host = inet_ntop(inet_pton($host));
-            }
-            $exposed[$host . '/' . (int)$node['l0_port']] = 'L0';
+            $comparisonHost = self::canonicalIp(trim($host, '[]')) ?? $host;
+            $exposed[$comparisonHost . '/' . (int)$node['l0_port']] = 'L0';
         }
         foreach ($this->items($value, 4096, '入口列表') as $entry) {
             $this->fields($entry, ['tier', 'node_id', 'host', 'port', 'sni'], '节点入口');
@@ -140,7 +164,7 @@ final class DeviceTrustPolicyInput
             $host = is_string($host) && filter_var($host, FILTER_VALIDATE_IP)
                 ? inet_ntop(inet_pton($host)) : $this->domain($host, '入口主机');
             $port = $this->integer($entry['port'], 1, 65535, '入口端口');
-            $endpoint = $host . '/' . $port;
+            $endpoint = (self::canonicalIp($host) ?? $host) . '/' . $port;
             if (isset($exposed[$endpoint]) && $exposed[$endpoint] !== $tier) {
                 throw new HttpException(422, '不同等级不能使用同一主机和端口，请检查节点默认 L0 入口');
             }
@@ -153,6 +177,19 @@ final class DeviceTrustPolicyInput
         }
         ksort($entries, SORT_STRING);
         return array_values($entries);
+    }
+
+    /** V2Node treats an IPv4-mapped IPv6 literal as the same exact IPv4 address. */
+    public static function canonicalIp(string $literal): ?string
+    {
+        if (!filter_var($literal, FILTER_VALIDATE_IP)) {
+            return null;
+        }
+        $packed = inet_pton($literal);
+        if (str_starts_with($packed, str_repeat("\0", 10) . "\xff\xff")) {
+            $packed = substr($packed, 12);
+        }
+        return inet_ntop($packed);
     }
 
     private function domain($value, string $label): string

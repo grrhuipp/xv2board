@@ -24,66 +24,112 @@ class DeviceTrustPolicyService
 
     public function current(): array
     {
-        $snapshot = $this->adminSettings();
+        return $this->ratingSettings($this->adminSettings());
+    }
+
+    private function ratingSettings(array $snapshot): array
+    {
         return $snapshot['settings'] + [
             'revision' => $snapshot['revision'],
             'rule_version' => $snapshot['rule_version'],
         ];
     }
 
-    public function save(array $settings, int $expectedRevision): array
+    private function requirePolicyTables(): void
     {
         if (!$this->ready()) {
             throw new HttpException(503, '请先安装试点评级数据库迁移');
         }
-        $settings = (new DeviceTrustPolicyInput())->normalize($settings);
+    }
+
+    /** JSON object property order may differ between clients. Values, types and list positions must match. */
+    private function sameSetting($input, $stored): bool
+    {
+        if ($input === $stored) {
+            return true;
+        }
+        if (!is_array($input) || !is_array($stored) || count($input) !== count($stored)) {
+            return false;
+        }
+        foreach ($stored as $key => $value) {
+            if (!array_key_exists($key, $input) || !$this->sameSetting($input[$key], $value)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** Validate and project a save without creating a policy row, rule version or site key. */
+    private function proposedSnapshot(array $old, array $settings, int $expectedRevision): array
+    {
+        if ($old['revision'] !== $expectedRevision) {
+            throw new HttpException(409, '设置已被其他管理员更新，请重新读取后再试');
+        }
+        // An old site must still be able to turn off rules that newer validators would reject.
+        // In this path every retained value comes from the stored snapshot, including on a no-op retry.
+        $disabled = array_replace($old['settings'], ['enabled' => false]);
+        $settings = ($settings['enabled'] ?? null) === false && $this->sameSetting($settings, $disabled)
+            ? $disabled : (new DeviceTrustPolicyInput())->normalize($settings);
+        if ($settings['enabled'] || $settings['entries'] !== $old['settings']['entries']) {
+            (new LegacyIngressExposure())->check($settings['entries']);
+        }
+        return [
+            'settings' => $settings,
+            'revision' => $old['revision'] + (int)($settings !== $old['settings']),
+            'rule_version' => $old['rule_version'] + (int)($this->classification($settings) !== $this->classification($old['settings'])),
+        ];
+    }
+
+    public function policiesForPreview(array $settings, int $expectedRevision): array
+    {
+        $this->requirePolicyTables();
+        $old = $this->adminSettings();
+        $proposed = $this->proposedSnapshot($old, $settings, $expectedRevision);
+        return ['current' => $this->ratingSettings($old), 'preview' => $this->ratingSettings($proposed)];
+    }
+
+    public function save(array $settings, int $expectedRevision): array
+    {
+        $this->requirePolicyTables();
         return DB::transaction(function () use ($settings, $expectedRevision) {
             DB::table(self::STATE)->insertOrIgnore(['id' => 1]);
             $state = DB::table(self::STATE)->where('id', 1);
             $row = (clone $state)->lockForUpdate()->first();
             $old = $this->snapshot($row);
-            if ($old['revision'] !== $expectedRevision) {
-                throw new HttpException(409, '设置已被其他管理员更新，请重新读取后再保存');
-            }
-            if ($settings['enabled'] || $settings['entries'] !== $old['settings']['entries']) {
-                (new LegacyIngressExposure())->check($settings['entries']);
-            }
-            if ($old['settings'] === $settings) {
+            $next = $this->proposedSnapshot($old, $settings, $expectedRevision);
+            if ($old['revision'] === $next['revision']) {
                 return $old;
             }
-            $ruleVersion = $old['rule_version'];
+            $settings = $next['settings'];
             $secret = $row->encrypted_site_key;
-            $classification = $this->classification($settings);
-            if ($classification !== $this->classification($old['settings'])) {
+            if ($old['rule_version'] !== $next['rule_version']) {
                 $secret = $secret ?: Crypt::encryptString(base64_encode(random_bytes(32)));
                 $now = Carbon::now()->timestamp;
-                DB::table(self::RULES)->where('rule_version', $ruleVersion)->update(['effective_until' => $now]);
-                $ruleVersion++;
+                DB::table(self::RULES)->where('rule_version', $old['rule_version'])->update(['effective_until' => $now]);
                 $key = $this->decodeKey($secret);
                 $weights = [];
                 foreach ($settings['groups'] as $group) {
                     $weights[$this->groupId($key, $group['key'])] = $group['weight_percent'];
                 }
                 DB::table(self::RULES)->insert([
-                    'rule_version' => $ruleVersion,
+                    'rule_version' => $next['rule_version'],
                     'effective_from' => $now,
                     'settings_json' => json_encode([
                         'scorable' => $settings['enabled'],
                         'weight_percent_by_service' => $weights,
                         'reading_grace_seconds' => $settings['reading_grace_seconds'],
                         'daily_active_cap_seconds' => $settings['daily_active_cap_seconds'],
-                        'groups' => $classification['groups'],
+                        'groups' => $this->classification($settings)['groups'],
                     ], JSON_THROW_ON_ERROR),
                 ]);
             }
-            $revision = $old['revision'] + 1;
             $state->update([
-                'revision' => $revision,
-                'rule_version' => $ruleVersion,
+                'revision' => $next['revision'],
+                'rule_version' => $next['rule_version'],
                 'settings_json' => json_encode($settings, JSON_THROW_ON_ERROR),
                 'encrypted_site_key' => $secret,
             ]);
-            return ['settings' => $settings, 'revision' => $revision, 'rule_version' => $ruleVersion];
+            return $next;
         }, 3);
     }
 
@@ -148,22 +194,34 @@ class DeviceTrustPolicyService
 
     public function entry(int $nodeId, string $tier): ?array
     {
-        $node = config('device_trust.nodes.' . $nodeId);
-        if (!is_array($node)) {
+        if (!is_array(config('device_trust.nodes.' . $nodeId))) {
             return null;
         }
-        $settings = $this->current();
-        if ($tier === 'L0' || ($settings['enabled'] && !empty($settings['tiers'][$tier]['enabled']))) {
-            foreach ($settings['entries'] as $entry) {
-                if ($entry['node_id'] === $nodeId && $entry['tier'] === $tier) {
-                    return ['host' => $entry['host'], 'port' => $entry['port'], 'sni' => $entry['sni']];
+        return $this->entriesForTier($this->current(), $tier)[$nodeId] ?? null;
+    }
+
+    /** Index public endpoints for one tier of the supplied current policy snapshot. */
+    public function entriesForTier(array $settings, string $tier): array
+    {
+        if ($tier !== 'L0' && (!$settings['enabled'] || empty($settings['tiers'][$tier]['enabled']))) {
+            return [];
+        }
+        $nodes = (array)config('device_trust.nodes', []);
+        $entries = [];
+        foreach ($settings['entries'] as $entry) {
+            $id = $entry['node_id'];
+            if ($entry['tier'] === $tier && is_int($id) && is_array($nodes[$id] ?? null)) {
+                $entries[$id] ??= ['host' => $entry['host'], 'port' => $entry['port'], 'sni' => $entry['sni']];
+            }
+        }
+        if ($tier === 'L0') {
+            foreach ($nodes as $id => $node) {
+                if (isset($node['l0_host'], $node['l0_port'])) {
+                    $entries[$id] ??= ['host' => $node['l0_host'], 'port' => $node['l0_port'], 'sni' => $node['l0_sni'] ?? null];
                 }
             }
         }
-        if ($tier === 'L0' && isset($node['l0_host'], $node['l0_port'])) {
-            return ['host' => $node['l0_host'], 'port' => $node['l0_port'], 'sni' => $node['l0_sni'] ?? null];
-        }
-        return null;
+        return $entries;
     }
 
     private function snapshot($row): array

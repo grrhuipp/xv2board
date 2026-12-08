@@ -23,23 +23,47 @@ final class InstallRatingService
     }
 
     /** Read-only rating of one proved installation across all its accounts and nodes. */
-    public function evaluate(string $installId): array
+    public function evaluate(string $installId, ?array $currentPolicy = null): array
     {
-        return DB::transaction(function () use ($installId) {
-            $current = $this->policies->current();
-            $now = CarbonImmutable::instance(now(config('app.timezone')));
+        return DB::transaction(function () use ($installId, $currentPolicy) {
+            $current = $currentPolicy ?? $this->policies->current();
+            return $this->evaluatePolicies($installId, ['current' => $current], true)['current'];
+        });
+    }
+
+    public function preview(string $installId, array $settings, int $expectedRevision): array
+    {
+        return DB::transaction(function () use ($installId, $settings, $expectedRevision) {
+            $policies = $this->policies->policiesForPreview($settings, $expectedRevision);
+            return ['revision' => $expectedRevision] + $this->evaluatePolicies($installId, $policies, false);
+        });
+    }
+
+    /** Compare drafts using the same clock, restrictions and historical rule weights as actual ratings. */
+    private function evaluatePolicies(string $installId, array $policies, bool $warmDayCache): array
+    {
+        $now = CarbonImmutable::instance(now(config('app.timezone')));
+        $lastAction = $this->restrictions->latest($installId);
+        $manualHold = $lastAction && $lastAction['restricted'] && ($lastAction['until'] === null || $lastAction['until'] > $now->timestamp);
+        $sourceHold = app(DeviceSourceRiskService::class)->activeHold($installId);
+        $legacyRestriction = null;
+        $windows = [];
+        $ratings = [];
+        foreach ($policies as $label => $current) {
             $first = $now->subDays($current['window_days'] - 1)->startOfDay();
             $metrics = ['days' => 0, 'services' => 0, 'bytes' => 0, 'active_seconds' => 0];
             $hasEffectiveUsage = false;
-            $days = [];
+            $days = $history = [];
             if ($current['enabled']) {
-                [$metrics, $hasEffectiveUsage, $days] = $this->measure($installId, $first, $now);
+                $legacyRestriction ??= $this->manuallyRestricted($installId, $now->timestamp);
+                if (!isset($windows[$first->timestamp])) {
+                    $measurement = $this->measure($installId, $first, $now, $warmDayCache);
+                    $measurement[] = $this->legacy->creditedDays($installId, $first->timestamp, $now->timestamp);
+                    $windows[$first->timestamp] = $measurement;
+                }
+                [$metrics, $hasEffectiveUsage, $days, $history] = $windows[$first->timestamp];
             }
-            $lastAction = $this->restrictions->latest($installId);
-            $manualHold = $lastAction && $lastAction['restricted'] && ($lastAction['until'] === null || $lastAction['until'] > $now->timestamp);
-            $restricted = $manualHold || ($current['enabled'] && $this->manuallyRestricted($installId, $now->timestamp));
-            $sourceHold = app(DeviceSourceRiskService::class)->activeHold($installId);
-            $history = $current['enabled'] ? $this->legacy->creditedDays($installId, $first->timestamp, $now->timestamp) : [];
+            $restricted = $manualHold || ($current['enabled'] && $legacyRestriction);
 
             $tier = 'L0';
             $levels = [];
@@ -83,13 +107,14 @@ final class InstallRatingService
                     'credited_days' => $observed['days'], 'thresholds' => $thresholds,
                     'shortfall' => $missing, 'reasons' => $reasons];
             }
-            return ['tier' => $tier, 'enabled' => $current['enabled'], 'install_id' => $installId,
+            $ratings[$label] = ['tier' => $tier, 'enabled' => $current['enabled'], 'install_id' => $installId,
                 'manual_restriction' => $manualHold ? $lastAction : null, 'restriction_revision' => $lastAction['revision'] ?? 0,
                 'source_restriction' => $sourceHold,
                 'metrics' => $metrics, 'legacy_days' => $legacyDays, 'levels' => $levels, 'revision' => $current['revision'],
                 'rule_version' => $current['rule_version'], 'window_days' => $current['window_days'],
                 'window_from' => $first->timestamp, 'evaluated_at' => $now->timestamp];
-        });
+        }
+        return $ratings;
     }
 
     /** Only an exact proven seat can carry an old operator restriction into this installation. */
@@ -122,7 +147,7 @@ final class InstallRatingService
         })->exists();
     }
 
-    private function measure(string $installId, CarbonImmutable $first, CarbonImmutable $now): array
+    private function measure(string $installId, CarbonImmutable $first, CarbonImmutable $now, bool $warmDayCache): array
     {
         $versions = [];
         $services = [];
@@ -149,7 +174,7 @@ final class InstallRatingService
                 if ($evidence === null) {
                     $end = min($day->addDay()->startOfDay()->timestamp, $now->timestamp);
                     $evidence = $this->measureDay($installId, $day->timestamp, $end, $versions);
-                    if ($plan) {
+                    if ($plan && $warmDayCache) {
                         $cache->storeAfterCommit($plan, $evidence);
                     }
                 }

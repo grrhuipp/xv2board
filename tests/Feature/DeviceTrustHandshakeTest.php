@@ -111,6 +111,97 @@ class DeviceTrustHandshakeTest extends TestCase
         $this->assertSame($before, $legacy());
     }
 
+    public function test_signed_multi_node_refresh_batches_policy_and_model_reads_without_reusing_stale_access(): void
+    {
+        $this->migratePilot();
+        require_once database_path('migrations/2026_12_07_000003_create_device_trust_policies.php');
+        (new \CreateDeviceTrustPolicies())->up();
+        $nodes = [];
+        foreach ([10, 9, 8, 7] as $id) {
+            $nodes[$id] = ['token' => bin2hex(random_bytes(32)), 'l0_host' => '127.0.0.1',
+                'l0_port' => 25000 + $id, 'lease_seconds' => $id * 10];
+            DB::table('v2_server_v2node')->updateOrInsert(['id' => $id], [
+                'protocol' => 'vless', 'network' => 'tcp', 'group_id' => '[9]', 'tls' => (int)($id === 8), 'rate' => 1,
+            ]);
+        }
+        config(['device_trust.enabled' => true, 'device_trust.nodes' => $nodes]);
+        $policy = app(\App\Services\DeviceTrust\DeviceTrustPolicyService::class);
+        $settings = $policy->adminSettings()['settings'];
+        $settings['enabled'] = true;
+        $settings['tiers']['L1']['enabled'] = true;
+        foreach (array_keys($nodes) as $id) {
+            $settings['entries'][] = ['node_id' => $id, 'tier' => 'L1', 'host' => '127.0.0.1', 'port' => 26000 + $id,
+                'sni' => $id === 8 ? 'tls.example.test' : null];
+        }
+        $settings['entries'][] = ['node_id' => 8, 'tier' => 'L0', 'host' => 'low.example.test', 'port' => 443, 'sni' => null];
+        $saved = $policy->save($settings, 0);
+        $pair = sodium_crypto_sign_keypair();
+        $install = hash('sha256', sodium_crypto_sign_publickey($pair));
+        DB::table('v2_user_devices')->insert(['user_id' => 41, 'status' => 1, 'device_id' => $install]);
+        $this->requestConfig(41, $pair, true)->assertStatus(202);
+        foreach ($nodes as $id => $node) {
+            $headers = ['Authorization' => 'Bearer ' . $node['token'], 'X-Node-Id' => (string)$id];
+            $snapshot = $this->postJson(self::NODE . 'sync', [], $headers)->assertOk()->json();
+            $this->postJson(self::NODE . 'ack', ['revision' => $snapshot['revision'], 'digest' => $snapshot['digest'],
+                'loaded_count' => count($snapshot['credentials'])], $headers)->assertOk();
+        }
+        $credential = DB::table('v2_dt_credentials')->value('id');
+        DB::table('v2_dt_usage_records')->insert(['batch_pk' => 1, 'node_id' => 7,
+            'sample_id' => (string)Str::uuid(), 'sample_sha256' => str_repeat('a', 64),
+            'credential_id' => $credential, 'generation' => 1, 'account_id' => 41, 'install_id' => $install,
+            'protocol' => 'vless', 'started_at' => self::AT, 'ended_at' => self::AT + 1, 'rule_version' => 2,
+            'bytes_up' => 0, 'bytes_down' => 8, 'observations' => json_encode([['service_id' => str_repeat('b', 64),
+                'bytes_up' => 0, 'bytes_down' => 8, 'active' => []]])]);
+        Carbon::setTestNow(Carbon::createFromTimestamp(self::AT + 2));
+        // Two live grants remain in the DB but lose eligibility at their group and transport gates.
+        DB::table('v2_server_v2node')->where('id', 9)->update(['group_id' => '[91]']);
+        DB::table('v2_server_v2node')->where('id', 10)->update(['network' => 'ws']);
+
+        $db = DB::connection();
+        $db->enableQueryLog();
+        try {
+            $db->flushQueryLog();
+            $config = $this->requestConfig(41, $pair, true)->assertOk()->json('data');
+            $queries = array_column($db->getQueryLog(), 'query');
+        } finally {
+            $db->disableQueryLog();
+        }
+        self::assertSame('L1', $config['tier']);
+        self::assertSame(['V2Node 7', 'V2Node 8'], array_column($config['proxies'], 'name'));
+        self::assertSame([26007, 26008], array_column($config['proxies'], 'port'));
+        self::assertSame(self::AT + 70, $config['valid_until']);
+        self::assertSame('tls.example.test', $config['proxies'][1]['servername']);
+        self::assertFalse($config['proxies'][1]['skip-cert-verify']);
+        $reads = [];
+        foreach (['v2_dt_policy', 'v2_server_v2node'] as $table) {
+            $reads[$table] = count(preg_grep('/\bfrom "' . $table . '"/i', $queries));
+        }
+        self::assertSame(['v2_dt_policy' => 1, 'v2_server_v2node' => 1], $reads);
+
+        $legacy = $this->requestConfig(41, $pair)->assertOk()->json('data');
+        self::assertSame('L0', $legacy['tier']);
+        self::assertSame([25007, 443], array_column($legacy['proxies'], 'port'));
+        self::assertSame('low.example.test', $legacy['proxies'][1]['servername']);
+        $settings['tiers']['L1']['days'] = 2;
+        $policy->save($settings, $saved['revision']);
+        $this->requestConfig(41, $pair, true)->assertOk()->assertJsonPath('data.tier', 'L0');
+        Carbon::setTestNow(Carbon::createFromTimestamp(self::AT + 69));
+        $crossedExpiry = false;
+        DB::listen(function ($query) use (&$crossedExpiry) {
+            // Simulate time spent measuring evidence that crosses the first node's ACK expiry.
+            if (!$crossedExpiry && str_contains($query->sql, 'from "v2_dt_usage_records"')) {
+                Carbon::setTestNow(Carbon::createFromTimestamp(self::AT + 70));
+                $crossedExpiry = true;
+            }
+        });
+        $remaining = $this->requestConfig(41, $pair, true)->assertOk()->json('data');
+        self::assertTrue($crossedExpiry);
+        self::assertSame(['V2Node 8'], array_column($remaining['proxies'], 'name'));
+        self::assertSame(self::AT + 80, $remaining['valid_until']);
+        DB::table('v2_dt_credentials')->where('id', $credential)->update(['generation' => 2]);
+        $this->requestConfig(41, $pair, true)->assertStatus(202)->assertJsonPath('code', 'node_pending');
+    }
+
     private function requestConfig(int $id, string $pair, bool $supportsTiers = false)
     {
         $auth = ['Authorization'=>"acct-$id"];
@@ -204,7 +295,21 @@ class DeviceTrustHandshakeTest extends TestCase
         $this->assertSame(['days'=>1,'services'=>2,'bytes'=>20,'active_seconds'=>0], $metrics['metrics']);
         $settings['tiers']['L2']['days'] = 30;
         $settings['entries'][1]['port'] = 25002; // Newly rotated protected address.
-        $saved = $policy->save($settings, $saved['revision']);
+        $adminRoute = collect(app('router')->getRoutes()->getRoutes())->first(function ($route) {
+            return str_ends_with($route->uri(), '/device-trust/install/restriction');
+        })->uri();
+        \Illuminate\Support\Facades\Cache::forever('test-admin', ['id' => 99, 'is_admin' => 1]);
+        $admin = ['Authorization' => 'test-admin'];
+        $draft = ['revision' => $saved['revision'], 'settings' => $settings];
+        $preview = '/' . dirname($adminRoute) . '/' . $shared['install_id'] . '/rating/preview';
+        $this->postJson($preview, $draft, $admin)->assertOk()
+            ->assertJsonPath('data.current.tier', 'L2')->assertJsonPath('data.preview.tier', 'L1')
+            ->assertJsonPath('data.preview.levels.L2.shortfall.days', 29);
+        $this->assertSame($saved['revision'], $policy->adminSettings()['revision']);
+        $tierConfig(41, $first, 'L2', 24002);
+        $tierConfig(41, $second, 'L0', 10809);
+        $saved = $this->postJson('/' . dirname($adminRoute, 2) . '/policy', $draft, $admin)
+            ->assertOk()->json('data');
         $this->assertSame(3, $saved['rule_version']);
         $tierConfig(41, $first, 'L1', 24001);
         $tierConfig(41, $second, 'L0', 10809);
@@ -213,12 +318,7 @@ class DeviceTrustHandshakeTest extends TestCase
         $tierConfig(42, $first, 'L2', 25002);
         require_once database_path('migrations/2026_12_07_000005_create_device_trust_restrictions.php');
         (new \CreateDeviceTrustRestrictions())->up();
-        $adminRoute = collect(app('router')->getRoutes()->getRoutes())->first(function ($route) {
-            return str_ends_with($route->uri(), '/device-trust/install/restriction');
-        })->uri();
-        \Illuminate\Support\Facades\Cache::forever('test-admin', ['id' => 99, 'is_admin' => 1]);
         $action = ['install_id' => $shared['install_id'], 'revision' => 0, 'restricted' => true, 'reason' => 'manual review'];
-        $admin = ['Authorization' => 'test-admin'];
         $this->postJson('/' . $adminRoute, $action, $admin)->assertOk()->assertJsonPath('data.revision', 1);
         $tierConfig(41, $first, 'L0', 10809);
         $tierConfig(42, $first, 'L0', 10809);

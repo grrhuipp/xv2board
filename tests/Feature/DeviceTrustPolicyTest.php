@@ -66,6 +66,47 @@ class DeviceTrustPolicyTest extends TestCase
         return $this->postJson($this->base, ['revision' => $revision, 'settings' => $settings], ['authorization' => 'policy-admin-test']);
     }
 
+    public function test_draft_groups_show_nearest_domain_precedence_and_validate_exact_ips_without_saving(): void
+    {
+        $this->migrate();
+        $groups = [
+            ['key' => 'video', 'name' => 'Video', 'weight_percent' => 100, 'domains' => ['example.test'], 'ips' => []],
+            ['key' => 'gray', 'name' => 'Gray', 'weight_percent' => 0, 'domains' => ['CDN.Example.Test.'], 'ips' => ['::ffff:192.0.2.8']],
+            ['key' => 'media', 'name' => 'Media', 'weight_percent' => 75, 'domains' => ['img.cdn.example.test', 'notexample.test'], 'ips' => []],
+        ];
+        $endpoint = $this->base . '/group-precedence';
+        $auth = ['authorization' => 'policy-admin-test'];
+        $this->postJson($endpoint, ['groups' => $groups], ['authorization' => 'policy-user-test'])->assertForbidden();
+        $rules = $this->postJson($endpoint, ['groups' => $groups], $auth)->assertOk()->json('data.overlaps');
+        self::assertSame(['cdn.example.test', 'img.cdn.example.test'], array_column(array_column($rules, 'first'), 'domain'));
+        self::assertSame(['example.test', 'cdn.example.test'], array_column(array_column($rules, 'then'), 'domain'));
+        self::assertSame(0, $rules[0]['first']['weight_percent']);
+        self::assertSame('Media', $rules[1]['first']['group']);
+        $this->postJson($endpoint, ['groups' => []], $auth)->assertOk()->assertJsonPath('data.overlaps', []);
+
+        $settings = $this->service->adminSettings()['settings'];
+        $settings['groups'] = $groups;
+        $normalized = (new \App\Services\DeviceTrust\DeviceTrustPolicyInput())->normalize($settings);
+        self::assertSame(['::ffff:192.0.2.8'], $normalized['groups'][0]['ips']);
+        $groups[0]['ips'] = ['192.0.2.8'];
+        $this->postJson($endpoint, ['groups' => $groups], $auth)->assertStatus(422);
+        $settings['groups'] = $groups;
+        $this->postSnapshot($settings, 0)->assertStatus(422);
+        $groups[0]['ips'] = [];
+        $groups[0]['domains'][] = 'cdn.example.test';
+        $this->postJson($endpoint, ['groups' => $groups], $auth)->assertStatus(422);
+        self::assertSame(0, $this->service->adminSettings()['revision']);
+        self::assertSame(0, DB::table('v2_dt_policy_rules')->count());
+
+        $initial = $this->postSnapshot($normalized, 0)->assertOk()->json('data');
+        $stored = $this->service->adminSettings()['settings'];
+        self::assertSame(['::ffff:192.0.2.8'], $stored['groups'][0]['ips']);
+        $this->postSnapshot($stored, $initial['revision'])->assertOk()->assertJsonPath('data.revision', $initial['revision']);
+        $stored['tiers']['L2']['days'] = 30;
+        $this->postSnapshot($stored, $initial['revision'])->assertOk()
+            ->assertJsonPath('data.revision', $initial['revision'] + 1)->assertJsonPath('data.rule_version', $initial['rule_version']);
+    }
+
     public function test_policy_requires_an_administrator_and_old_unmigrated_pilot_keeps_l0(): void
     {
         $this->getJson($this->base)->assertForbidden();
@@ -152,6 +193,69 @@ class DeviceTrustPolicyTest extends TestCase
         self::assertNull($this->service->nodePolicy());
     }
 
+    public static function oldAddressConflicts(): array
+    {
+        return [['group'], ['entry']];
+    }
+
+    /** @dataProvider oldAddressConflicts */
+    public function test_only_an_unchanged_old_policy_can_be_disabled_without_revalidating_its_address_conflict(string $conflict): void
+    {
+        $this->migrate();
+        require_once database_path('migrations/2026_12_07_000001_create_device_trust_pilot.php');
+        (new \CreateDeviceTrustPilot())->up();
+        config(['device_trust.nodes.7.l0_host' => '192.0.2.22']);
+        $settings = $this->service->adminSettings()['settings'];
+        $settings['enabled'] = $settings['tiers']['L2']['enabled'] = true;
+        $settings['groups'] = [
+            ['key'=>'one','name'=>'One','domains'=>[],'ips'=>['192.0.2.10'],'weight_percent'=>50],
+            ['key'=>'two','name'=>'Two','domains'=>[],'ips'=>['192.0.2.11'],'weight_percent'=>25],
+        ];
+        $settings['entries'][] = ['tier'=>'L2','node_id'=>7,'host'=>'::ffff:192.0.2.23','port'=>443,'sni'=>null];
+        $settings = $this->postSnapshot($settings, 0)->assertOk()->json('data.settings');
+        // These literal pairs were distinct to the original PHP validator.
+        if ($conflict === 'group') {
+            $settings['groups'][1]['ips'] = ['::ffff:192.0.2.10'];
+            $rule = DB::table('v2_dt_policy_rules')->where('rule_version', 2);
+            $historical = json_decode($rule->value('settings_json'), true, 16, JSON_THROW_ON_ERROR);
+            $historical['groups'][1]['ips'] = $settings['groups'][1]['ips'];
+            $rule->update(['settings_json' => json_encode($historical, JSON_THROW_ON_ERROR)]);
+        } else {
+            $settings['entries'][0]['host'] = '::ffff:192.0.2.22';
+        }
+        DB::table('v2_dt_policy')->where('id', 1)->update(['settings_json' => json_encode($settings, JSON_THROW_ON_ERROR)]);
+        $before = $this->service->version(2);
+        $wire = $this->service->nodePolicy();
+        $disabled = array_replace($settings, ['enabled' => false]);
+        // Clients can reorder JSON object properties without changing any value or list position.
+        $submission = array_reverse($disabled, true);
+        $submission['groups'][0] = array_reverse($submission['groups'][0], true);
+        $preview = fn($s, $r) => $this->postJson(dirname($this->base) . '/install/' . str_repeat('f', 64) . '/rating/preview',
+            ['revision' => $r, 'settings' => $s], ['authorization' => 'policy-admin-test']);
+        Carbon::setTestNow(Carbon::createFromTimestamp(self::AT + 60));
+        $preview($submission, 0)->assertStatus(409);
+        $preview($submission, 1)->assertOk()->assertJsonPath('data.current.enabled', true)
+            ->assertJsonPath('data.preview.enabled', false)->assertJsonPath('data.preview.rule_version', 3);
+        $reorderedGroups = array_reverse($disabled['groups']);
+        foreach ([['window_days' => 89], ['window_days' => '90'], ['extra' => null], ['groups' => $reorderedGroups]] as $change) {
+            $modified = array_replace($disabled, $change);
+            $preview($modified, 1)->assertStatus(422);
+            $this->postSnapshot($modified, 1)->assertStatus(422);
+        }
+        self::assertSame($wire, $this->service->nodePolicy());
+        self::assertSame($before, $this->service->version(2));
+        $this->postSnapshot($submission, 1)->assertOk()->assertJsonPath('data.revision', 2)
+            ->assertJsonPath('data.rule_version', 3)->assertJsonPath('data.settings', $disabled);
+        self::assertNull($this->service->nodePolicy());
+        self::assertNull($this->service->entry(7, 'L2'));
+        self::assertSame(array_replace($before, ['effective_until' => self::AT + 60]), $this->service->version(2));
+        self::assertFalse($this->service->version(3)['scorable']);
+        $this->postSnapshot($submission, 2)->assertOk()->assertJsonPath('data.revision', 2);
+        $preview($settings, 2)->assertStatus(422);
+        $this->postSnapshot($settings, 2)->assertStatus(422);
+        self::assertSame($disabled, $this->service->adminSettings()['settings']);
+    }
+
     public function test_ambiguous_rules_unsafe_inputs_and_empty_upgrade_are_rejected_atomically(): void
     {
         $this->migrate();
@@ -181,6 +285,9 @@ class DeviceTrustPolicyTest extends TestCase
         $s['entries'] = [['tier' => 'L2', 'node_id' => 7, 'host' => 'L0.example.test.', 'port' => 443, 'sni' => null]];
         $this->postSnapshot($s, 0)->assertStatus(422);
         $s['entries'][0]['host'] = '2001:0db8:0000:0000:0000:0000:0000:0001';
+        $this->postSnapshot($s, 0)->assertStatus(422);
+        config(['device_trust.nodes.8.l0_host' => '192.0.2.8']);
+        $s['entries'][0]['host'] = '::ffff:192.0.2.8';
         $this->postSnapshot($s, 0)->assertStatus(422);
         $s['entries'][0]['host'] = 'tier.example.test';
         $s['entries'][] = array_replace($s['entries'][0], ['tier' => 'L3', 'node_id' => 8]);
@@ -254,6 +361,45 @@ class DeviceTrustPolicyTest extends TestCase
         $this->getJson($url, ['authorization' => 'policy-user-test'])->assertForbidden();
         $this->getJson($url, ['authorization' => 'policy-admin-test'])->assertOk()
             ->assertJsonPath('data.tier', 'L0')->assertJsonPath('data.install_id', $install);
+    }
+
+    public function test_draft_preview_checks_permissions_schema_revision_and_save_validation_without_creating_policy_state(): void
+    {
+        $admin = ['authorization' => 'policy-admin-test'];
+        $install = str_repeat('e', 64);
+        $base = dirname($this->base) . '/install/';
+        $path = $base . $install . '/rating/preview';
+        $snapshot = $this->service->adminSettings();
+        $input = ['revision' => 0, 'settings' => $snapshot['settings']];
+        $this->postJson($path, $input)->assertForbidden();
+        $this->postJson($path, $input, ['authorization' => 'policy-user-test'])->assertForbidden();
+        $this->postJson($path, $input, $admin)->assertStatus(503);
+        $this->migrate();
+        $this->postJson($path, ['settings' => $input['settings']], $admin)->assertStatus(422);
+        $this->postJson($path, ['revision' => '0', 'settings' => []], $admin)->assertStatus(422);
+        $this->postJson($path, ['revision' => 0, 'settings' => []], $admin)->assertStatus(422);
+        $this->postJson($path, ['revision' => 1] + $input, $admin)->assertStatus(409);
+        $this->postJson($base . 'DVE_' . $install . '/rating/preview', $input, $admin)->assertNotFound();
+        // A valid bare fingerprint can be inspected before it has a seat, just like the rating GET.
+        $initial = $this->getJson($base . $install . '/rating', $admin)->assertOk()->json('data');
+        $this->postJson($path, $input, $admin)->assertOk()->assertJsonPath('data.revision', 0)
+            ->assertJsonPath('data.current', $initial)->assertJsonPath('data.preview', $initial);
+
+        require_once database_path('migrations/2026_12_07_000001_create_device_trust_pilot.php');
+        (new \CreateDeviceTrustPilot())->up();
+        $input['settings']['enabled'] = true;
+        $this->postJson($path, $input, $admin)->assertOk()->assertJsonPath('data.current', $initial)
+            ->assertJsonPath('data.preview.tier', 'L0')->assertJsonPath('data.preview.revision', 1)
+            ->assertJsonPath('data.preview.rule_version', 2);
+        $input['settings']['entries'][] = ['tier' => 'L2', 'node_id' => 7, 'host' => 'public.example.test', 'port' => 443, 'sni' => null];
+        DB::unprepared('CREATE TABLE v2_server_vmess (id INTEGER PRIMARY KEY, show INTEGER, group_id TEXT, host TEXT, port TEXT)');
+        DB::table('v2_server_vmess')->insert(['id' => 1, 'show' => 1, 'group_id' => '[1]', 'host' => 'public.example.test', 'port' => '443']);
+        $this->postJson($path, $input, $admin)->assertStatus(422);
+        self::assertSame($snapshot, $this->service->adminSettings());
+        self::assertSame(0, DB::table('v2_dt_policy')->count());
+        self::assertSame(0, DB::table('v2_dt_policy_rules')->count());
+        config(['device_trust.enabled' => false]);
+        $this->postJson($path, $input, $admin)->assertNotFound();
     }
 
     public function test_source_policy_requires_opt_in_and_writes_independently_of_classification(): void

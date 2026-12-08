@@ -351,6 +351,87 @@ final class DeviceTrustRatingTest extends TestCase
             ->assertJsonPath('data.legacy_days.L1', 1)->assertJsonCount(2, 'data.source_incidents');
     }
 
+    public function test_preview_compares_one_recovered_install_with_historical_evidence_and_matches_the_actual_save(): void
+    {
+        $this->createMigratedInstallation();
+        require_once database_path('migrations/2026_12_07_000003_create_device_trust_policies.php');
+        require_once database_path('migrations/2026_12_07_000005_create_device_trust_restrictions.php');
+        require_once database_path('migrations/2026_12_07_000006_create_device_trust_hardware.php');
+        (new \CreateDeviceTrustPolicies())->up();
+        (new \CreateDeviceTrustRestrictions())->up();
+        (new \CreateDeviceTrustHardware())->up();
+        config(['device_trust.enabled' => true, 'device_trust.daily_cache' => true, 'device_trust.legacy_migration' => true,
+            'device_trust.test_user_ids' => [1], 'device_trust.legacy_history_days' => 15, 'device_trust.legacy_history_ceiling' => 2]);
+        $device = 'DVE_' . hash('sha256', 'preview verified device');
+        $recovered = hash('sha256', 'replacement signing key');
+        DB::table('v2_dt_hw_devices')->insert(['device_id' => $device, 'owner_install_id' => $this->install,
+            'current_install_id' => $recovered, 'last_challenge' => 2]);
+        DB::table('v2_dt_hw_keys')->insert(['install_id' => $recovered, 'device_id' => $device]);
+        $admin = ['authorization' => 'preview-admin'];
+        Cache::forever('preview-admin', ['id' => 7, 'is_admin' => 1]);
+        $policyUrl = '/' . collect(app('router')->getRoutes())->first(fn($r) =>
+            str_ends_with($r->uri(), '/device-trust/policy'))->uri();
+        $ratingUrl = dirname($policyUrl) . '/install/' . $device . '/rating';
+        $post = fn($settings, $revision = 1) => $this->postJson($ratingUrl . '/preview', compact('settings', 'revision'), $admin);
+
+        Carbon::setTestNow(Carbon::parse('2026-12-01 08:00:00', 'Asia/Shanghai'));
+        $service = new DeviceTrustPolicyService();
+        $settings = $service->adminSettings()['settings'];
+        $settings['enabled'] = true;
+        $settings['tiers']['L1']['enabled'] = $settings['tiers']['L2']['enabled'] = true;
+        $settings['tiers']['L2']['days'] = 3;
+        $settings['groups'][] = ['key' => 'video', 'name' => 'Video', 'weight_percent' => 50,
+            'domains' => ['video.example'], 'ips' => []];
+        $settings = $service->save($settings, 0)['settings'];
+        $wire = $service->nodePolicy();
+        $serviceId = $wire['groups'][0]['service_id'];
+        foreach (['2026-12-05 09:00:00', '2026-12-07 09:00:00'] as $day) {
+            $t = $this->timestamp($day);
+            $this->sample($t, $t + 2, [$this->obs($serviceId, 20, $t, $t + 2)]);
+        }
+        DB::table('v2_dt_legacy_days')->insert(['user_id' => 1, 'device_id' => 'dev_old',
+            'day_start' => $this->timestamp('2026-12-06 00:00:00'), 'frozen_tier' => 2]);
+        Carbon::setTestNow(Carbon::parse('2026-12-07 12:00:00', 'Asia/Shanghai'));
+        $cacheWrites = 0;
+        \Illuminate\Support\Facades\Event::listen(\Illuminate\Cache\Events\KeyWritten::class,
+            function ($event) use (&$cacheWrites) {
+                if (str_starts_with($event->key, 'dt:day:')) {
+                    ++$cacheWrites;
+                }
+            });
+        $draft = $settings;
+        $draft['tiers']['L2']['days'] = 4;
+        $draft['groups'][0]['weight_percent'] = 0;
+        $draft['reading_grace_seconds'] = 60;
+        DB::enableQueryLog();
+        $data = $post($draft)->assertOk()->assertJsonPath('data.revision', 1)
+            ->assertJsonPath('data.current.tier', 'L2')->assertJsonPath('data.preview.tier', 'L1')
+            ->assertJsonPath('data.preview.lookup_id', $device)->assertJsonPath('data.preview.install_id', $this->install)
+            ->assertJsonPath('data.preview.legacy_days.L2', 1)->assertJsonPath('data.preview.levels.L2.shortfall.days', 1)
+            ->assertJsonPath('data.preview.metrics', ['days' => 2, 'services' => 1, 'bytes' => 20, 'active_seconds' => 2])
+            ->assertJsonPath('data.preview.revision', 2)->assertJsonPath('data.preview.rule_version', 3)->json('data');
+        $short = array_replace($draft, ['window_days' => 1]);
+        $post($short)->assertOk()->assertJsonPath('data.preview.metrics.days', 1)
+            ->assertJsonPath('data.preview.metrics.bytes', 10)->assertJsonPath('data.preview.legacy_days.L2', 0)
+            ->assertJsonPath('data.preview.levels.L2.shortfall.days', 3);
+        foreach (DB::getQueryLog() as $query) {
+            self::assertDoesNotMatchRegularExpression('/^\s*(insert|update|delete|replace|create|alter|drop)\b/i', $query['query']);
+        }
+        DB::disableQueryLog();
+        self::assertSame(0, $cacheWrites);
+        self::assertSame($wire, $service->nodePolicy());
+        self::assertSame($data['current'], $this->getJson($ratingUrl, $admin)->assertOk()->json('data'));
+        $this->postJson($policyUrl, ['revision' => 1, 'settings' => $draft], $admin)->assertOk();
+        self::assertSame($data['preview'], $this->getJson($ratingUrl, $admin)->assertOk()->json('data'));
+        $post($draft)->assertStatus(409);
+
+        DB::table('v2_dt_restriction_events')->insert(['install_id' => $this->install, 'revision' => 1, 'restricted' => true,
+            'reason' => 'operator hold', 'admin_id' => 7, 'created_at' => now()->timestamp]);
+        $post($settings, 2)->assertOk()->assertJsonPath('data.preview.tier', 'L0')
+            ->assertJsonPath('data.preview.levels.L2.reasons', ['manual_device_restriction'])
+            ->assertJsonPath('data.preview.manual_restriction.reason', 'operator hold');
+    }
+
     /** @dataProvider historicalDailyAllowances */
     public function test_historical_weights_grace_and_daily_allowance_at_rule_change(int $dailyCap, int $expectedTime): void
     {
