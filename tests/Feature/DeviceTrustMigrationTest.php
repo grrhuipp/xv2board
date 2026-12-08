@@ -116,13 +116,18 @@ final class DeviceTrustMigrationTest extends TestCase
     }
 
     /** Freeze two eligible days against the original full legacy seat. */
-    private function freezeHistoricalSessions(): array
+    private function freezeHistoricalSessions(?string $override = null): array
     {
         require_once database_path('migrations/2026_12_07_000004_create_device_trust_legacy_days.php');
         (new \CreateDeviceTrustLegacyDays())->up();
         Schema::table('v2_sr_device_profiles', function (Blueprint $t) {
             $t->string('exposure_tier')->default('domestic_limited');
+            $t->string('exposure_tier_override')->nullable();
         });
+        if ($override !== null) {
+            DB::table('v2_sr_device_profiles')->where('user_id', 101)->where('device_id', self::SLOT)
+                ->update(['exposure_tier_override' => $override]);
+        }
         Schema::create('v2_sr_client_sessions', function (Blueprint $t) {
             $t->increments('id');
             foreach (['user_id','started_at','ended_at','effective_bytes_up','effective_bytes_down',
@@ -172,6 +177,12 @@ final class DeviceTrustMigrationTest extends TestCase
         self::assertSame(['L1'=>[$day2->toDateString()=>true],'L2'=>[],'L3'=>[]], $read(0));
         \App\Models\UserDevice::unbindDevice(101, self::SLOT);
         self::assertEmpty($read(0)['L1']);
+    }
+
+    public function testHistoricalDaysRespectTheLowerOperatorOverrideAtCutover(): void
+    {
+        $this->freezeHistoricalSessions('public_intl');
+        self::assertSame(2, DB::table('v2_dt_legacy_days')->where('frozen_tier', 1)->count());
     }
 
     private function bindAndroid(string $secret)

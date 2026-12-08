@@ -6,9 +6,11 @@ namespace App\Services\SmartRoute;
 
 use App\Models\SmartRoute\SrProviderGrant;
 use App\Models\SmartRoute\SrProviderPackage;
+use App\Services\DeviceTrust\LegacyIngressExposure;
 use App\Services\SmartRoute\SmartRouteMetricsService;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
+use Symfony\Component\Yaml\Yaml;
 
 /**
  * Provider Grant 服务
@@ -65,11 +67,11 @@ final class ProviderGrantService
             if (!$package) {
                 return $this->emptyPayload($grant);
             }
-            $raw = (string)$package->payload;
+            // Historical targeted grants can carry proxy rows. The tier merger only emits rules.
+            $raw = $this->filterProxyPackage((string)$package->payload, LegacyIngressExposure::active());
             $sha256 = hash('sha256', $raw);
             $providerId = 'prov_' . $package->id;
             $providerType = $package->provider_type;
-            $cacheTag = (string)$package->id . ':' . (string)$package->updated_at;
         } else {
             $merged = SrProviderPackage::mergedForTier($grant->exposure_tier);
             if (!$merged) {
@@ -79,14 +81,11 @@ final class ProviderGrantService
             $sha256 = $merged['sha256'];
             $providerId = 'prov_merged_' . implode('_', $merged['package_ids']);
             $providerType = 'mihomo_proxy_provider';
-            $cacheTag = implode('-', $merged['package_ids']) . ':' . (string)$merged['updated_at'];
         }
 
-        // 7.4：provider payload 版本化缓存。
-        // 编码（gzip 压缩）对大 payload 是 CPU 重活，按 manifest generation + 缓存标签 + 编码方式缓存编码结果，
-        // generation 在入口映射/配置变更时自增（bumpManifestGeneration），天然失效，无需手动清缓存。
+        // 规则变更新增 generation；合并、定向及过滤后的实际内容分别按摘要缓存编码。
         $generation = (new SmartRouteMetricsService())->manifestGeneration();
-        $cacheKey = "sr:provider:payload:{$generation}:{$cacheTag}:{$encoding}";
+        $cacheKey = "sr:provider:payload:{$generation}:{$encoding}:{$sha256}";
         $ttl = (int)($providerCfg['package_cache_ttl_seconds'] ?? 300);
 
         $encoded = null;
@@ -116,6 +115,54 @@ final class ProviderGrantService
             'sha256' => $sha256,
             'expires_at' => date('c', $grant->expires_at),
         ];
+    }
+
+    /** A last-good response can predate both pilot protection and content-keyed encoding caches. */
+    public function filterCachedPayload(array $payload): array
+    {
+        $guard = LegacyIngressExposure::active();
+        if (!$guard->hasProtectedEndpoints()) {
+            return $payload;
+        }
+        $encoding = $payload['encoding'];
+        $raw = $payload['payload'];
+        if ($encoding === 'base64' || $encoding === 'gzip+base64') {
+            $raw = base64_decode($raw, true);
+            if ($raw !== false && $encoding === 'gzip+base64') {
+                $raw = gzdecode($raw);
+            }
+        } elseif ($encoding !== 'plain') {
+            throw new \UnexpectedValueException('provider_encoding_unavailable');
+        }
+        if (!is_string($raw) || !hash_equals($payload['sha256'], hash('sha256', $raw))) {
+            throw new \UnexpectedValueException('provider_digest_mismatch');
+        }
+        $filtered = $this->filterProxyPackage($raw, $guard);
+        if ($filtered !== $raw) {
+            $payload['payload'] = $this->encodePayload($filtered, $encoding);
+            $payload['sha256'] = hash('sha256', $filtered);
+        }
+        return $payload;
+    }
+
+    private function filterProxyPackage(string $raw, LegacyIngressExposure $guard): string
+    {
+        if ($raw === '' || !$guard->hasProtectedEndpoints()) {
+            return $raw;
+        }
+        try {
+            $doc = Yaml::parse($raw);
+            // Rule and proxy provider documents have known endpoint-bearing sections. A legacy
+            // scalar, URI subscription or other opaque format cannot be checked as a provider.
+            if (!is_array($doc) || array_diff(array_keys($doc), ['proxies', 'proxy-providers', 'rules', 'rule-providers'])) {
+                throw new \UnexpectedValueException();
+            }
+            $filtered = $guard->filterClashDocument($doc);
+            return $filtered === $doc ? $raw : Yaml::dump($filtered, 6, 2, Yaml::DUMP_EMPTY_ARRAY_AS_SEQUENCE);
+        } catch (\Throwable $e) {
+            // Parser messages can quote a proxy line; keep them out of HTTP responses and logs.
+            throw new \UnexpectedValueException('provider_routes_unavailable');
+        }
     }
 
     private function emptyPayload(SrProviderGrant $grant): array

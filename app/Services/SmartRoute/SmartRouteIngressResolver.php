@@ -7,6 +7,9 @@ namespace App\Services\SmartRoute;
 use App\Models\SmartRoute\SrDeviceProfile;
 use App\Models\SmartRoute\SrIngressMap;
 use App\Models\SmartRoute\SrIngressPool;
+use App\Services\DeviceTrust\AccountAdmission;
+use Illuminate\Database\QueryException;
+use Illuminate\Support\Facades\Log;
 
 /**
  * SmartRoute 入口映射共享解析器（6.4 入口映射策略统一）。
@@ -22,37 +25,46 @@ use App\Models\SmartRoute\SrIngressPool;
  * 设备查询 / tier 取值 / 单节点+批量入口查询也在此统一暴露，使 AppClient 侧
  * 不再直接 import/操作 Sr* 模型。
  *
- * 行为零变化：所有方法体逐字搬移自上述两处，调用方各自的外围处理（host 为空跳过、
- * null 翻译为原值等）保持原样，不在本服务内统一。
  */
 final class SmartRouteIngressResolver
 {
     /**
      * 解析用户当前活跃的 SmartRoute 设备档案（status=1）。
      *
-     * 逐字搬移自 ClashConfigBuilder::applySmartRouteIngress 的设备查询段：
-     * 优先按 device_id / install_id 命中请求设备，
-     * 命中失败则回退到该用户最近活跃的设备。
+     * 沿用本机已绑定的旧入口。只有仍走原兼容流程的账号可以回退到最近设备。
      */
     public function resolveActiveDevice(int $userId, ?string $deviceId = null): ?SrDeviceProfile
     {
+        $pilotEnabled = config('device_trust.enabled') === true;
         $deviceQuery = SrDeviceProfile::where('user_id', $userId)->where('status', 1);
-        $device = null;
-
         if (!empty($deviceId)) {
-            $device = (clone $deviceQuery)
+            $exact = clone $deviceQuery;
+            if ($pilotEnabled) {
+                // A read replica may still list a recently unbound device as active.
+                $exact->useWritePdo();
+            }
+            $device = $exact
                 ->where(function ($query) use ($deviceId) {
                     $query->where('device_id', $deviceId)
                         ->orWhere('install_id', $deviceId);
                 })
                 ->orderByDesc('last_active_at')
                 ->first();
+            if ($device) {
+                return $device;
+            }
         }
-        if (!$device) {
-            $device = $deviceQuery->orderByDesc('last_active_at')->first();
+        if ($pilotEnabled) {
+            try {
+                if (AccountAdmission::state($userId) !== AccountAdmission::NOT_ENROLLED) {
+                    return null;
+                }
+            } catch (QueryException $e) {
+                Log::warning('[SmartRoute] Unable to verify account admission for legacy ingress fallback');
+                return null;
+            }
         }
-
-        return $device;
+        return $deviceQuery->orderByDesc('last_active_at')->first();
     }
 
     /**

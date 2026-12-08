@@ -197,7 +197,7 @@ final class DeviceTrustRatingTest extends TestCase
         self::assertSame($held['metrics'], $released['metrics']);
     }
 
-    public function test_migrated_days_are_deduplicated_by_level_and_require_new_effective_usage(): void
+    public function test_migrated_days_help_only_the_proved_device_and_cannot_supply_bytes_time_or_services(): void
     {
         $this->createMigratedInstallation();
         config(['device_trust.enabled' => true, 'device_trust.legacy_migration' => true,
@@ -210,7 +210,14 @@ final class DeviceTrustRatingTest extends TestCase
         $this->current['tiers'] = array_fill_keys(['L1', 'L2', 'L3'], $rule);
         $before = $this->rating->evaluate($this->install);
         self::assertSame('L0', $before['tier']);
-        self::assertSame(['L1' => 0, 'L2' => 0, 'L3' => 0], $before['legacy_days']);
+        self::assertSame(['L1' => 4, 'L2' => 2, 'L3' => 1], $before['legacy_days']);
+        self::assertSame(['services' => 1, 'bytes' => 5, 'active_seconds' => 2], $before['levels']['L1']['shortfall']);
+        $this->current['tiers']['L2'] = ['enabled' => true, 'days' => 2, 'services' => 0, 'bytes' => 0, 'active_seconds' => 0];
+        $atUpgrade = $this->rating->evaluate($this->install);
+        self::assertSame('L2', $atUpgrade['tier']);
+        self::assertSame(['days' => 0, 'services' => 0, 'bytes' => 0, 'active_seconds' => 0], $atUpgrade['metrics']);
+        self::assertSame('L0', $this->rating->evaluate(hash('sha256', 'another installation'))['tier']);
+        $this->current['tiers']['L2'] = $rule;
         $t = $this->timestamp('2026-12-05 12:00:00');
         $this->sample($t, $t + 2, [$this->obs('service', 5, $t, $t + 2)], 2, 2);
         $result = $this->rating->evaluate($this->install);

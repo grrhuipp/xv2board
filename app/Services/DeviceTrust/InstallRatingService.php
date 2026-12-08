@@ -39,7 +39,7 @@ final class InstallRatingService
             $manualHold = $lastAction && $lastAction['restricted'] && ($lastAction['until'] === null || $lastAction['until'] > $now->timestamp);
             $restricted = $manualHold || ($current['enabled'] && $this->manuallyRestricted($installId, $now->timestamp));
             $sourceHold = app(DeviceSourceRiskService::class)->activeHold($installId);
-            $history = $hasEffectiveUsage ? $this->legacy->creditedDays($installId, $first->timestamp, $now->timestamp) : [];
+            $history = $current['enabled'] ? $this->legacy->creditedDays($installId, $first->timestamp, $now->timestamp) : [];
 
             $tier = 'L0';
             $levels = [];
@@ -63,7 +63,8 @@ final class InstallRatingService
                 if (!$rule['enabled']) {
                     $reasons[] = 'level_disabled';
                 }
-                if (!$hasEffectiveUsage) {
+                // A proved, frozen use day is evidence only up to that device's historical tier.
+                if (!$hasEffectiveUsage && empty($history[$name])) {
                     $reasons[] = 'no_effective_usage';
                 }
                 if ($restricted) {

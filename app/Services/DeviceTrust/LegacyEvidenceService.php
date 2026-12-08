@@ -20,8 +20,16 @@ final class LegacyEvidenceService
             || !Schema::hasColumn('v2_sr_device_profiles', 'exposure_tier')) {
             return;
         }
-        $tier = ExposureTier::weight((string)DB::table('v2_sr_device_profiles')
-            ->where('id', $profileId)->where('user_id', $userId)->where('device_id', $deviceId)->value('exposure_tier'));
+        $fields = ['exposure_tier'];
+        if (Schema::hasColumn('v2_sr_device_profiles', 'exposure_tier_override')) {
+            $fields[] = 'exposure_tier_override';
+        }
+        $profile = DB::table('v2_sr_device_profiles')->where('id', $profileId)->where('user_id', $userId)
+            ->where('device_id', $deviceId)->first($fields);
+        if (!$profile) {
+            return;
+        }
+        $tier = ExposureTier::weight(($profile->exposure_tier_override ?? null) ?: (string)$profile->exposure_tier);
         if (!$tier) {
             return;
         }

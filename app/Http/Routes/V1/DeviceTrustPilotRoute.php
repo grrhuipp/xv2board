@@ -14,6 +14,7 @@ final class DeviceTrustPilotRoute
             'prefix' => AppClientSettings::path() . '/device-trust',
             'middleware' => [DeviceTrustPilotEnabled::class, 'smart_route_auth'],
         ], function ($router) {
+            $router->post('admission', 'V1\DeviceTrust\DeviceTrustAppController@admission');
             $router->post('challenge', 'V1\DeviceTrust\DeviceTrustAppController@challenge');
             $router->post('config', 'V1\DeviceTrust\DeviceTrustAppController@config');
         });

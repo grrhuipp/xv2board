@@ -2,6 +2,7 @@
 
 namespace App\Services\AppClient;
 
+use App\Services\DeviceTrust\LegacyIngressExposure;
 use App\Services\UserService;
 use App\Services\ServerService;
 use App\Models\Order;
@@ -89,8 +90,9 @@ class AppClientResponseAdapter
         if ($userService->isAvailable($user)) {
             $serverService = new ServerService();
             $servers = $serverService->getAvailableServers($user);
-            $nodesData = $this->clashConfigBuilder->buildNodesData($user, $servers, $currentDeviceId);
-            $configYaml = $this->clashConfigBuilder->buildClashConfig($user, $currentDeviceId);
+            $guard = LegacyIngressExposure::active();
+            $nodesData = $this->clashConfigBuilder->buildNodesData($user, $servers, $currentDeviceId, $guard);
+            $configYaml = $this->clashConfigBuilder->buildClashConfig($user, $currentDeviceId, $guard);
         }
         $encryptedNodes = $this->encrypt($nodesData);
         $encryptedConfig = $this->encrypt($configYaml);

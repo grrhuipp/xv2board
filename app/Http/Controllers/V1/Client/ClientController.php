@@ -7,6 +7,7 @@ use App\Protocols\General;
 use App\Protocols\Singbox\Singbox;
 use App\Protocols\Singbox\SingboxOld;
 use App\Protocols\ClashMeta;
+use App\Services\DeviceTrust\LegacyIngressExposure;
 use App\Services\ServerService;
 use App\Services\UserService;
 use App\Services\NodeIpWhitelist;
@@ -44,6 +45,7 @@ class ClientController extends Controller
             $serverService = new ServerService();
             $servers = $serverService->getAvailableServers($user);
             $this->applySubscriptionHostRules($servers, $user, $location['as'] ?? null, $ip);
+            $servers = LegacyIngressExposure::active()->filter($servers);
             if($flag) {
                 if (!strpos($flag, 'sing')) {
                     $this->setSubscribeInfoToServers($servers, $user);

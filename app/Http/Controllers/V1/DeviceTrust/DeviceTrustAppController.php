@@ -5,13 +5,40 @@ declare(strict_types=1);
 namespace App\Http\Controllers\V1\DeviceTrust;
 
 use App\Http\Controllers\Controller;
+use App\Models\User;
+use App\Services\DeviceTrust\AccountAdmission;
 use App\Services\DeviceTrust\InstallCredentialService;
+use Illuminate\Database\QueryException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Symfony\Component\HttpKernel\Exception\HttpException;
 
 final class DeviceTrustAppController extends Controller
 {
+    public function admission(Request $request): JsonResponse
+    {
+        $userId = (int)$request->input('user.id', 0);
+        if ($userId <= 0) {
+            return response()->json(['code' => 'admission_unavailable'], 503);
+        }
+
+        try {
+            $uuid = User::whereKey($userId)->useWritePdo()->value('uuid');
+            if (!is_string($uuid) || $uuid === '') {
+                return response()->json(['code' => 'admission_unavailable'], 503);
+            }
+            $state = AccountAdmission::state($userId);
+        } catch (QueryException $e) {
+            report($e);
+            return response()->json(['code' => 'admission_unavailable'], 503);
+        }
+        return response()->json(['code' => 'ok', 'data' => [
+            'account_id' => (string)$userId,
+            'account_uuid_sha256' => hash('sha256', strtolower($uuid)),
+            'state' => $state,
+        ]]);
+    }
+
     public function challenge(Request $request, InstallCredentialService $service): JsonResponse
     {
         return $this->respond($request, function (int $userId) use ($request, $service) {
@@ -35,8 +62,7 @@ final class DeviceTrustAppController extends Controller
         $headers = ['Cache-Control' => 'private, no-store', 'Vary' => 'Authorization'];
         // smart_route_auth supplies user.id from the authenticated account.
         $userId = (int)$request->input('user.id', 0);
-        if (!config('device_trust.enabled', false) || $userId <= 0 ||
-            !in_array($userId, array_map('intval', config('device_trust.test_user_ids', [])), true)) {
+        if (!config('device_trust.enabled', false) || $userId <= 0 || !AccountAdmission::isAllowlisted($userId)) {
             return response()->json(['code' => 'feature_unavailable'], 404, $headers);
         }
 

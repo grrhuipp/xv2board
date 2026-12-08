@@ -8,12 +8,13 @@ final class DeviceTrustPilotEnabled
 {
     public function handle($request, Closure $next)
     {
-        if (config('device_trust.enabled') !== true) {
-            return response()->json(['code' => 'not_found'], 404)
-                ->header('Cache-Control', 'private, no-store');
-        }
-        $response = $next($request);
+        $response = config('device_trust.enabled') === true
+            ? $next($request)
+            : response()->json(['code' => 'not_found'], 404);
         $response->headers->set('Cache-Control', 'private, no-store');
+        if (!in_array('authorization', array_map('strtolower', $response->getVary()), true)) {
+            $response->setVary('Authorization', false);
+        }
         return $response;
     }
 }

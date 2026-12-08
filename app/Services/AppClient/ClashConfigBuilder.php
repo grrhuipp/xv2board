@@ -2,6 +2,7 @@
 
 namespace App\Services\AppClient;
 
+use App\Services\DeviceTrust\LegacyIngressExposure;
 use App\Services\UserService;
 use App\Services\ServerService;
 use App\Services\SmartRoute\SmartRouteIngressResolver;
@@ -32,9 +33,10 @@ class ClashConfigBuilder
         $this->ingressResolver = $ingressResolver ?: new SmartRouteIngressResolver();
     }
 
-    public function buildNodesData($user, $servers, ?string $deviceId = null)
+    public function buildNodesData($user, $servers, ?string $deviceId = null, ?LegacyIngressExposure $guard = null)
     {
         $servers = $this->applySmartRouteIngress($user, $servers, $deviceId);
+        $servers = ($guard ?? LegacyIngressExposure::active())->filter($servers);
         $nodes = [['name' => 'AutoSelect', 'server' => '', 'server_port' => 80, 'flag' => 'AUTO', 'type' => 'urltest', 'index' => 0]];
         $index = 0;
         foreach ($servers as $item) {
@@ -46,7 +48,7 @@ class ClashConfigBuilder
         }
         return $nodes;
     }
-    public function buildClashConfig($user, ?string $deviceId = null)
+    public function buildClashConfig($user, ?string $deviceId = null, ?LegacyIngressExposure $guard = null)
     {
         $userService = new UserService();
         if (!$userService->isAvailable($user)) return '';
@@ -75,9 +77,20 @@ class ClashConfigBuilder
             elseif ($item['type'] === 'anytls') $built = $this->buildClashAnytls($uuid, $item);
             if ($built) { $proxy[] = $built; $proxies[] = $item['name']; }
         }
-        $config['proxies'] = array_merge($config['proxies'] ?? [], $proxy);
+        $combined = array_merge($config['proxies'] ?? [], $proxy);
+        $config['proxies'] = $combined;
+        $config = ($guard ?? LegacyIngressExposure::active())->filterClashDocument($config);
+        // Groups can explicitly name a removed template proxy as well as include generated proxies by regex.
+        $removed = count($combined) === count($config['proxies']) ? [] :
+            array_diff(array_column($combined, 'name'), array_column($config['proxies'], 'name'));
+        if ($removed) {
+            $proxies = array_values(array_diff($proxies, $removed));
+        }
         foreach ($config['proxy-groups'] as $k => $v) {
             if (!is_array($config['proxy-groups'][$k]['proxies'])) $config['proxy-groups'][$k]['proxies'] = [];
+            if ($removed) {
+                $config['proxy-groups'][$k]['proxies'] = array_values(array_diff($config['proxy-groups'][$k]['proxies'], $removed));
+            }
             $isFilter = false;
             foreach ($config['proxy-groups'][$k]['proxies'] as $src) {
                 foreach ($proxies as $dst) {

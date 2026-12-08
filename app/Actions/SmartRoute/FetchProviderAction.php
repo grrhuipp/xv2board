@@ -69,7 +69,7 @@ class FetchProviderAction
             $resilience->rememberProviderPayload($grantId, $payload);
             return ApiResponse::srSuccess($payload);
         } catch (\Throwable $e) {
-            return $this->degradeOrFail($resilience, $metrics, $grantId, $e);
+            return $this->degradeOrFail($resilience, $metrics, $grantService, $grantId, $e);
         }
     }
 
@@ -80,6 +80,7 @@ class FetchProviderAction
     private function degradeOrFail(
         SmartRouteResilienceService $resilience,
         SmartRouteMetricsService $metrics,
+        ProviderGrantService $grantService,
         string $grantId,
         \Throwable $e
     ): JsonResponse {
@@ -88,14 +89,18 @@ class FetchProviderAction
         if ($resilience->degradeEnabled()) {
             $lastGood = $resilience->recallProviderPayload($grantId);
             if ($lastGood !== null) {
-                $metrics->recordProviderDegradeServed();
-                $payload = $lastGood['payload'];
-                $payload['degraded'] = [
-                    'served_from_cache' => true,
-                    'stage' => 'provider_build',
-                    'stale_seconds' => max(0, time() - (int)($lastGood['stored_at'] ?? time())),
-                ];
-                return ApiResponse::srSuccess($payload, 'degraded');
+                try {
+                    $payload = $grantService->filterCachedPayload($lastGood['payload']);
+                    $payload['degraded'] = [
+                        'served_from_cache' => true,
+                        'stage' => 'provider_build',
+                        'stale_seconds' => max(0, time() - (int)($lastGood['stored_at'] ?? time())),
+                    ];
+                    $metrics->recordProviderDegradeServed();
+                    return ApiResponse::srSuccess($payload, 'degraded');
+                } catch (\Throwable $e) {
+                    Log::warning('[SmartRoute][provider] cached package could not be verified');
+                }
             }
         }
 

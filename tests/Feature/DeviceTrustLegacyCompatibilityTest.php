@@ -5,6 +5,7 @@ namespace Tests\Feature;
 use App\Models\SmartRoute\SrDeviceProfile;
 use App\Services\AppClient\AppClientSettings;
 use App\Services\DeviceTrust\DeviceTrustPolicyService;
+use App\Services\SmartRoute\SmartRouteMetricsService;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
@@ -59,6 +60,92 @@ final class DeviceTrustLegacyCompatibilityTest extends TestCase
         self::assertSame($baseline, $this->runLegacyClient(true, false));
         // Even if an old installation probes the optional route, it can continue its usual flow.
         self::assertSame($baseline, $this->runLegacyClient(true, true));
+    }
+
+    public function testLegacyLoginAndSubscriptionsKeepEachPilotDevicesOwnIngress(): void
+    {
+        config(['device_trust.enabled' => true, 'device_trust.test_user_ids' => [7]]);
+        DB::table('v2_user')->where('id', 7)->update(['device_limit' => 2]);
+        $newDevice = 'dev_new135';
+        $old = $this->legacyLoginAndSubscription(self::DEVICE, self::INSTALL);
+        $new = $this->legacyLoginAndSubscription($newDevice, 'new-installation-135');
+        $oldAgain = $this->legacyLoginAndSubscription(self::DEVICE, self::INSTALL);
+
+        $thirdParty = $this->get('/api/v1/client/subscribe?token=' . self::TOKEN)->assertOk();
+        $uri = trim(base64_decode($thirdParty->getContent(), true));
+        self::assertSame('public-sub.example.test', parse_url($uri, PHP_URL_HOST));
+        self::assertSame(self::UUID, parse_url($uri, PHP_URL_USER));
+        self::assertSame(2, DB::table('v2_user_devices')->where('user_id', 7)->where('status', 1)->count());
+        $this->assertDatabaseHas('v2_sr_device_profiles', ['user_id' => 7, 'device_id' => self::DEVICE,
+            'trust_level' => 'trusted', 'exposure_tier' => 'domestic_limited']);
+        self::assertSame(array_fill(0, 3, 'old-app-tier.example.test'), $old);
+        self::assertSame($old, $oldAgain);
+        self::assertSame(array_fill(0, 3, 'public-sub.example.test'), $new);
+    }
+
+    public function testLegacyLoginAndSubscriptionWithoutDeviceFollowTheAccountsDeviceLimit(): void
+    {
+        config(['device_trust.enabled' => true, 'device_trust.test_user_ids' => [7]]);
+        $base = '/api/v1/' . AppClientSettings::path();
+        $headers = ['User-Agent' => 'V2Board/1.3.5'];
+        $credentials = ['email' => 'subscriber@example.test', 'password' => 'fixture-password', 'app_version' => '1.3.5'];
+        $this->postJson($base . '/login', $credentials, $headers)->assertOk()
+            ->assertJsonPath('status', 0)->assertJsonPath('data.need_update', true);
+        $this->get($base . '/subscribe?token=' . self::TOKEN, $headers)->assertOk()
+            ->assertJsonPath('status', 0)->assertJsonPath('data.need_update', true);
+
+        DB::table('v2_user')->where('id', 7)->update(['device_limit' => 0]);
+        self::assertSame(array_fill(0, 3, 'public-sub.example.test'), $this->legacyLoginAndSubscription(null, null));
+        self::assertSame(1, DB::table('v2_user_devices')->where('user_id', 7)->count());
+    }
+
+    public function testAccountIngressFallbackStaysAvailableOutsideThePilotAndStopsAfterWithdrawal(): void
+    {
+        DB::table('v2_user')->where('id', 7)->update(['device_limit' => 2]);
+        $newDevice = 'dev_second135';
+        $newInstall = 'second-installation-135';
+        $oldHosts = array_fill(0, 3, 'old-app-tier.example.test');
+        $baseHosts = array_fill(0, 3, 'public-sub.example.test');
+        config(['device_trust.enabled' => false, 'device_trust.test_user_ids' => [7]]);
+        self::assertSame($oldHosts, $this->legacyLoginAndSubscription($newDevice, $newInstall));
+
+        config(['device_trust.enabled' => true, 'device_trust.test_user_ids' => []]);
+        self::assertSame($oldHosts, $this->legacyLoginAndSubscription($newDevice, $newInstall));
+
+        DB::table('v2_dt_credentials')->insert(['user_id' => 7, 'install_id' => hash('sha256', 'retired-install'),
+            'binding_device_id' => self::DEVICE, 'protocol_secret' => encrypt(self::UUID, false),
+            'revoked_at' => time(), 'created_at' => time(), 'updated_at' => time()]);
+        self::assertSame($baseHosts, $this->legacyLoginAndSubscription($newDevice, $newInstall));
+        self::assertSame($oldHosts, $this->legacyLoginAndSubscription(self::DEVICE, self::INSTALL));
+        self::assertSame(2, DB::table('v2_user_devices')->where('user_id', 7)->where('status', 1)->count());
+    }
+
+    private function legacyLoginAndSubscription(?string $deviceId, ?string $installId): array
+    {
+        return array_column($this->legacyRouteLists($deviceId, $installId), 'Fixture VLESS');
+    }
+
+    private function legacyRouteLists(?string $deviceId, ?string $installId): array
+    {
+        $base = '/api/v1/' . AppClientSettings::path();
+        $headers = ['User-Agent' => 'V2Board/1.3.5'];
+        $identity = array_filter(['device_id' => $deviceId, 'install_id' => $installId]);
+        $login = $this->postJson($base . '/login', $identity + [
+            'email' => 'subscriber@example.test', 'password' => 'fixture-password',
+            'app_version' => '1.3.5', 'os_type' => 'android',
+        ], $headers)->assertOk()->assertJsonPath('status', 1)->assertJsonPath('devices.current_device_id', $deviceId);
+        $sub = $this->get($base . '/subscribe?' . http_build_query(['token' => $login->json('token')] + $identity), $headers)
+            ->assertOk()->assertHeader('X-Encrypted', '1');
+        $decode = static fn (string $cipher) => openssl_decrypt($cipher, 'aes-128-cbc', self::AES_KEY, 0, self::AES_IV);
+        $nodes = json_decode($decode($login->json('configsNodes')), true, 512, JSON_THROW_ON_ERROR);
+        $loginProxies = collect(Yaml::parse($decode($login->json('configs')))['proxies']);
+        $subProxies = collect(Yaml::parse($decode($sub->getContent()))['proxies']);
+        foreach ($loginProxies->concat($subProxies) as $proxy) {
+            self::assertSame(self::UUID, $proxy['uuid']);
+        }
+        return [$loginProxies->pluck('server', 'name')->all(),
+            collect($nodes)->where('type', 'vless')->pluck('server', 'name')->all(),
+            $subProxies->pluck('server', 'name')->all()];
     }
 
     public function testOneNewInstallationBindsThroughPasswordLoginForTwoAccounts(): void
@@ -143,6 +230,59 @@ final class DeviceTrustLegacyCompatibilityTest extends TestCase
         self::assertSame([$rule], Yaml::parse($decoded)['rules']);
         self::assertStringNotContainsString($private, $decoded);
         self::assertStringNotContainsString($private, $provider->getContent());
+    }
+
+    public function testLegacyConfigurationAndBothManifestCachesOmitAnIngressThatBecomesProtected(): void
+    {
+        require_once database_path('migrations/2026_12_07_000003_create_device_trust_policies.php');
+        (new \CreateDeviceTrustPolicies())->up();
+        $private = 'new-pilot-only.example.test';
+        $safe = 'unchanged-legacy.example.test';
+        $policies = app(DeviceTrustPolicyService::class);
+        $snapshot = $policies->adminSettings();
+        $settings = $snapshot['settings'];
+        $settings['enabled'] = $settings['tiers']['L3']['enabled'] = true;
+        $settings['entries'][] = ['node_id' => 5, 'tier' => 'L3', 'host' => $private, 'port' => 9443, 'sni' => $private];
+        $policies->save($settings, $snapshot['revision']);
+
+        $extra = (array) DB::table('v2_server_v2node')->where('id', 5)->first();
+        DB::table('v2_server_v2node')->insert(array_replace($extra, ['id' => 6, 'sort' => 2,
+            'name' => 'Other VLESS', 'host' => $safe]));
+        $oldMap = DB::table('v2_sr_ingress_map')->where('server_type', 'v2node')->where('server_id', 5);
+        $oldMap->update(['ingress_host' => $private, 'ingress_port' => 9443]);
+        $keys = sodium_crypto_sign_keypair();
+        DB::statement('ALTER TABLE v2_sr_device_profiles ADD COLUMN exposure_tier_override TEXT');
+        DB::table('v2_sr_device_profiles')->where('device_id', self::DEVICE)->update([
+            'public_key' => base64_encode(sodium_crypto_sign_publickey($keys)), 'platform' => 'android',
+            'exposure_tier_override' => 'domestic_limited',
+        ]);
+        config(['device_trust.enabled' => false, 'smartroute.provider.require_device_signature' => 1,
+            'smartroute.performance.manifest_cache_enabled' => 1]);
+        $manifest = fn () => $this->signedPost('manifest/resolve', ['network_type' => 'wifi', 'app_version' => '1.3.5'], $keys)
+            ->assertOk()->assertJsonPath('code', 0);
+        $hosts = static fn ($response) => collect($response->json('data.visible_nodes'))->pluck('ingress_host', 'display_name')->all();
+        $both = ['Fixture VLESS' => $private, 'Other VLESS' => $safe];
+        self::assertSame($both, $hosts($manifest()));
+        self::assertSame(array_fill(0, 3, $both), $this->legacyRouteLists(self::DEVICE, self::INSTALL));
+
+        config(['device_trust.enabled' => true]);
+        // Read last-good before a successful request can refresh it with an already-filtered response.
+        DB::statement('ALTER TABLE v2_sr_provider_grants RENAME TO unavailable_provider_grants');
+        $lastGood = $manifest()->assertJsonPath('data.degraded.served_from_cache', true);
+        $onlySafe = ['Other VLESS' => $safe];
+        self::assertSame($onlySafe, $hosts($lastGood));
+        DB::statement('ALTER TABLE unavailable_provider_grants RENAME TO v2_sr_provider_grants');
+        self::assertSame(array_fill(0, 3, $onlySafe), $this->legacyRouteLists(self::DEVICE, self::INSTALL));
+
+        $oldMap->update(['ingress_host' => 'old-app-tier.example.test', 'ingress_port' => 8443]);
+        // The database now has a safe host; omitting that row here proves this request read the warm static cache.
+        $cached = $manifest();
+        self::assertArrayNotHasKey('degraded', $cached->json('data'));
+        self::assertSame($onlySafe, $hosts($cached));
+        app(SmartRouteMetricsService::class)->bumpManifestGeneration();
+        $both['Fixture VLESS'] = 'old-app-tier.example.test';
+        self::assertSame($both, $hosts($manifest()));
+        self::assertSame(array_fill(0, 3, $both), $this->legacyRouteLists(self::DEVICE, self::INSTALL));
     }
 
     public function testSignedManifestRefreshUpdatesTheExistingDeviceVersionAfterAnUpgrade(): void

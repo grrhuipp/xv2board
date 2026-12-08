@@ -8,10 +8,12 @@ use App\Services\DeviceTrust\NodeCredentialService;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
+use Illuminate\Testing\TestResponse;
 use Tests\TestCase;
 
 final class DeviceTrustAppTest extends TestCase
 {
+    private const ACCOUNT_UUID = [101 => '53A356F6-9669-46E4-A920-3B318B743962', 102 => '64a270c7-b75b-42db-a2c0-56fcc9a7b37a'];
     private string $key;
     private string $pub;
     private string $install;
@@ -33,6 +35,7 @@ final class DeviceTrustAppTest extends TestCase
         Schema::create('v2_user', function (Blueprint $t) {
             $t->integer('id')->primary();
             $t->string('token');
+            $t->string('uuid');
             foreach (['u', 'd', 'banned'] as $name) $t->integer($name)->default(0);
             $t->integer('transfer_enable')->default(1000);
             $t->integer('expired_at')->nullable();
@@ -50,7 +53,7 @@ final class DeviceTrustAppTest extends TestCase
         $this->install = hash('sha256', $pk);
         $this->base = '/api/v1/' . AppClientSettings::path() . '/device-trust/';
         foreach ([101, 102] as $account) {
-            DB::table('v2_user')->insert(['id' => $account, 'token' => "test-$account"]);
+            DB::table('v2_user')->insert(['id' => $account, 'token' => "test-$account", 'uuid' => self::ACCOUNT_UUID[$account]]);
             DB::table('v2_user_devices')->insert(['user_id' => $account, 'status' => 1, 'device_id' => $this->install]);
         }
     }
@@ -69,6 +72,98 @@ final class DeviceTrustAppTest extends TestCase
             'challenge_id' => $challenge['challenge_id'],
             'signature' => base64_encode(sodium_crypto_sign_detached($challenge['message'], $this->key)),
         ];
+    }
+
+    private function assertPrivateAdmission(TestResponse $response): void
+    {
+        self::assertTrue($response->headers->hasCacheControlDirective('no-store'));
+        self::assertTrue($response->headers->hasCacheControlDirective('private'));
+        self::assertContains('authorization', array_map('strtolower', $response->getVary()));
+    }
+
+    private function assertAdmissionState(int $account, string $state, array $payload = []): void
+    {
+        $connection = DB::connection();
+        $connection->flushQueryLog();
+        $connection->enableQueryLog();
+        try {
+            $response = $this->send('admission', $payload, $account)->assertOk()
+                ->assertExactJson(['code' => 'ok', 'data' => ['account_id' => (string) $account, 'state' => $state,
+                    'account_uuid_sha256' => hash('sha256', strtolower(self::ACCOUNT_UUID[$account]))]]);
+            $this->assertPrivateAdmission($response);
+            foreach ($connection->getQueryLog() as $query) {
+                self::assertMatchesRegularExpression('/^\s*(select|pragma)\b/i', $query['query']);
+            }
+        } finally {
+            $connection->disableQueryLog();
+        }
+    }
+
+    public function testAdmissionReadsOnlyTheAuthenticatedAccountsMembershipAndIssuanceHistory(): void
+    {
+        config(['device_trust.test_user_ids' => [101]]);
+        $spoofed = ['account_id' => '101', 'user' => ['id' => 101, 'uuid' => self::ACCOUNT_UUID[101]],
+            'account_uuid_sha256' => hash('sha256', strtolower(self::ACCOUNT_UUID[101])), 'device_id' => $this->install];
+        $this->assertAdmissionState(101, 'device_required');
+        $this->assertAdmissionState(102, 'not_enrolled', $spoofed);
+        self::assertSame(0, DB::table('v2_dt_credentials')->count());
+        self::assertSame(0, DB::table('v2_dt_challenges')->count());
+
+        $this->send('config', $this->proof())->assertStatus(202);
+        $challengesAfterConfig = DB::table('v2_dt_challenges')->count();
+        config(['device_trust.test_user_ids' => []]);
+        $this->assertAdmissionState(101, 'withdrawn');
+        $this->assertAdmissionState(102, 'not_enrolled', $spoofed);
+        DB::table('v2_dt_credentials')->where('user_id', 101)->update(['revoked_at' => time()]);
+        $this->assertAdmissionState(101, 'withdrawn');
+        config(['device_trust.test_user_ids' => ['101']]);
+        $this->assertAdmissionState(101, 'device_required');
+        self::assertSame(2, DB::table('v2_user_devices')->count());
+        self::assertSame(1, DB::table('v2_dt_credentials')->count());
+        self::assertSame($challengesAfterConfig, DB::table('v2_dt_challenges')->count());
+    }
+
+    public function testAdmissionReadsIssuanceOnTheCurrentSiteWhenAccountIdsOverlap(): void
+    {
+        $this->send('config', $this->proof())->assertStatus(202);
+        config(['device_trust.test_user_ids' => []]);
+        $this->assertAdmissionState(101, 'withdrawn');
+
+        config(['database.connections.admission_site_b' => config('database.connections.device_app_test')]);
+        DB::setDefaultConnection('admission_site_b');
+        (new \CreateDeviceTrustPilot())->up();
+        Schema::create('v2_user', static function (Blueprint $table) {
+            $table->integer('id')->primary();
+            $table->string('token');
+            $table->string('uuid');
+            $table->integer('banned');
+        });
+        DB::table('v2_user')->insert(['id' => 101, 'token' => 'test-101', 'banned' => 0, 'uuid' => self::ACCOUNT_UUID[101]]);
+        $this->assertAdmissionState(101, 'not_enrolled');
+        DB::setDefaultConnection('device_app_test');
+        $this->assertAdmissionState(101, 'withdrawn');
+    }
+
+    public function testAdmissionErrorsArePrivateAndNeverAuthorizeLegacyFallback(): void
+    {
+        $path = $this->base . 'admission';
+        $missing = $this->postJson($path, ['user' => ['id' => 101]])->assertStatus(403)->assertJsonPath('code', 'auth.missing_token');
+        $invalid = $this->send('admission', [], 999)->assertStatus(403)->assertJsonPath('code', 'auth.invalid_token');
+        DB::table('v2_user')->where('id', 102)->update(['banned' => 1]);
+        $banned = $this->send('admission', [], 102)->assertStatus(403)->assertJsonPath('code', 'auth.banned');
+        DB::table('v2_user')->where('id', 101)->update(['uuid' => '']);
+        $noAccountIdentity = $this->send('admission', [])->assertStatus(503)->assertExactJson(['code' => 'admission_unavailable']);
+        DB::table('v2_user')->where('id', 101)->update(['uuid' => self::ACCOUNT_UUID[101]]);
+        config(['device_trust.enabled' => false]);
+        $off = $this->send('admission', [])->assertStatus(404)->assertExactJson(['code' => 'not_found']);
+
+        config(['device_trust.enabled' => true, 'device_trust.test_user_ids' => []]);
+        Schema::drop('v2_dt_credentials');
+        $unavailable = $this->send('admission', [])->assertStatus(503)->assertExactJson(['code' => 'admission_unavailable']);
+        foreach ([$missing, $invalid, $banned, $noAccountIdentity, $off, $unavailable] as $error) {
+            $this->assertPrivateAdmission($error);
+            self::assertArrayNotHasKey('data', $error->json());
+        }
     }
 
     public function testProofIsAccountBoundSingleUseAndPendingContainsNoSecret(): void

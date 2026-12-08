@@ -6,6 +6,7 @@ namespace App\Actions\SmartRoute;
 
 use App\Models\SmartRoute\SrDeviceProfile;
 use App\Models\User;
+use App\Services\DeviceTrust\LegacyIngressExposure;
 use App\Services\SmartRoute\Enums\EnvironmentClass;
 use App\Services\SmartRoute\ManifestBuilder;
 use App\Services\SmartRoute\SmartRouteIpResolver;
@@ -57,6 +58,10 @@ class ResolveManifestAction
         try {
             $builder = new ManifestBuilder();
             $manifest = $builder->build($user, $device, $networkType, $isFirstOpen);
+            $manifest = $this->allowedManifest($manifest);
+            if ($manifest === null) {
+                return $this->unavailable($resilience, $metrics);
+            }
             $metrics->recordManifestLatency((microtime(true) - $startedAt) * 1000);
             // 成功即刷新 last-good，供后续构建异常时降级复用。
             $resilience->rememberManifest((int)$user->id, (string)$device->device_id, (string)$networkType, $manifest);
@@ -95,9 +100,9 @@ class ResolveManifestAction
 
         if ($resilience->degradeEnabled()) {
             $lastGood = $resilience->recallManifest((int)$user->id, (string)$device->device_id, (string)$networkType);
-            if ($lastGood !== null) {
+            $manifest = $lastGood === null ? null : $this->allowedManifest($lastGood['manifest']);
+            if ($manifest !== null) {
                 $metrics->recordManifestDegradeServed();
-                $manifest = $lastGood['manifest'];
                 $manifest['degraded'] = [
                     'served_from_cache' => true,
                     'stage' => 'manifest_build',
@@ -107,6 +112,25 @@ class ResolveManifestAction
             }
         }
 
+        return $this->unavailable($resilience, $metrics);
+    }
+
+    /** All paths, including a static cache hit and a last-good response, use the current protected pool. */
+    private function allowedManifest(array $manifest): ?array
+    {
+        try {
+            $guard = LegacyIngressExposure::active();
+            if ($guard->hasProtectedEndpoints()) {
+                $manifest['visible_nodes'] = $guard->filter($manifest['visible_nodes'], 'ingress_host', 'ingress_port');
+            }
+            return $manifest;
+        } catch (\Throwable $e) {
+            return null;
+        }
+    }
+
+    private function unavailable(SmartRouteResilienceService $resilience, SmartRouteMetricsService $metrics): JsonResponse
+    {
         $metrics->recordManifestUnavailable();
         $retryAfter = $resilience->retryAfterSeconds();
         return ApiResponse::srCode(
