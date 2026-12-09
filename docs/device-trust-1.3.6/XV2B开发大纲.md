@@ -10,11 +10,13 @@
 - [x] **重装换钥和原席位恢复**。已登记设备匹配后绑定新安装密钥，退役旧签名者，并换发各有效账号凭证。原设备按当前规则符合 L2 或 L3 时直接恢复相应层级。继续执行原有滚动窗口、限级和解绑规则。
 - [x] **老 App 覆盖后的首次配置（面板）**。正式 1.3.5 保存的会话可用账号 UUID 摘要核对准入。原设备双签认领原席位后，首次配置就按当前门槛读取已冻结的旧使用日。新设备使用相同账号时从自身历史评级。旧登录、订阅、节点清单和 Provider 均已覆盖普通及缓存回包。见[准入契约](pilot-api-v1.md)及[存量使用日规则](observation-tiers.md)。
 - [ ] **平台能力实测。** Windows 分别验证覆盖、卸载重装、系统重装；记录支撑恢复的可信硬件凭据及 TPM 被清除或更换后的行为。Android 将同签名卸载重装与恢复出厂分开验；系统提供的 `ANDROID_ID` 可帮助查找，恢复出厂后可能改变。未经实机验证的平台能力单列，iOS、macOS 留待 Mac 验收。[Android 标识说明](https://developer.android.com/reference/android/provider/Settings.Secure#ANDROID_ID) · [Windows TPM 说明](https://learn.microsoft.com/en-us/windows/security/hardware-security/tpm/tpm-fundamentals)
+- [ ] **Windows 硬件标识恢复（`windows_hwid_v1`）。** 面板已实现客户端上报 SMBIOS 或 TPM 背书密钥摘要的恢复，7 天内超过 3 个不同安装接管时返回 `409 hardware_identity_conflict`，不换代。默认关闭，由 `DEVICE_TRUST_WINDOWS_HWID_RECOVERY` 开启，生产认证不切换。本机无界面验收已通过重装接回 L2、不同硬件从 L0 开始和接管上限；App 图形界面步骤因本机端口被占未运行，用户决定先发布。开放项：图形界面复测；换代瞬间的用量缺口；后台没有清除冲突标记的操作；`V2nodeSupportTest` 仅在本地 MySQL 未运行时报错。见[普通 Windows 重装恢复](windows-hwid-recovery.md)。
 - [x] **V2Node 与 XV2B：检测导出配置后的重复使用。** 只比较同一份节点凭证、同一代密码的已认证实际传输，可跨节点归并。站点可调持续重叠门槛。顺序换网、单次城市变化、连接空闲、来源不可信或地域未知均不触发。可信来源只代表连接出口；手机移动网络与代理可能影响定位。仅上传用于比较的站内来源摘要和粗粒度地区。 已通过双原生节点与真实面板验收。
 - [x] **XV2B、V2Node 与 App：处置。** 首次确认持续异地并发时仅换发有问题的节点密码，保留设备评级；节点加载新代、停止旧连接后，正版 App 通过安装签名领取新代。迟到和重传不能再次触发处理。新一代密码在换发之后又出现独立的持续异地并发，才临时限制该设备到 L0，在后台展示依据及到期时间。已泄露的入口地址仍通过后续换入口保护。其他设备和历史用量分别核对。 已验证两次独立冲突、换代和临时 L0；各 App 平台实测见本轮验收。
+- [x] **导出配置验收（只测不改）。** 单安装凭证复制进独立 mihomo 后持续可用，用量仍记到原账号和原安装；跨地区持续重叠换代后 2.8 秒、管理员 `reset:devices` 后 4.7 秒副本被拒；同地区共享不会被发现。5 个场景全部通过。开放项：换代瞬间 12 批旧代用量返回 `422 credential_outside_grant`，每方向 18,432 字节只进入账号原始推送，待决定。见[导出配置验收](credential-export-acceptance.md)。
 - [ ] **联调与启用。** 两台设备、两个账号、至少两台节点验证真假恢复、跨节点重叠、换网误判、换代、复发及解除；分开记录合成证明、原生硬件证明和真正的系统重装。新功能按白名单独立开启，公开 SUB 维持 L0。生产切换需另行验收。上一轮已实测的安装密钥链路见《Android、Windows 与 XV2B 安装评级验收》。
 
-安卓的设备匹配与重装结果见[普通安卓重装恢复](android-ssaid-recovery.md)。Windows 限级到期后的自动恢复、账号退出试点和旧版本兼容的进度见[联合复验](windows-android-acceptance.md)。独立硬件证明与凭证共享处置见[上一轮联合验收](hardware-sharing-acceptance.md)。
+安卓的设备匹配与重装结果见[普通安卓重装恢复](android-ssaid-recovery.md)。Windows 硬件标识恢复及其本机验收见[普通 Windows 重装恢复](windows-hwid-recovery.md)，导出凭证的实测见[导出配置验收](credential-export-acceptance.md)。Windows 限级到期后的自动恢复、账号退出试点和旧版本兼容的进度见[联合复验](windows-android-acceptance.md)。独立硬件证明与凭证共享处置见[上一轮联合验收](hardware-sharing-acceptance.md)。
 
 ## 一、开发前对齐三方接口
 
