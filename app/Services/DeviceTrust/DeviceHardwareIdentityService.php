@@ -13,8 +13,17 @@ use Symfony\Component\HttpKernel\Exception\HttpException;
 
 final class DeviceHardwareIdentityService
 {
-    private const ANDROID_SSAID_PROVIDER = 'android_ssaid_v1';
+    /**
+     * Client-reported identifiers carry no attestor signature. Each has its own switch and DVE
+     * namespace, so it can never select an attested identity or another platform's identity.
+     */
+    private const CLIENT_REPORTED = [
+        'android_ssaid_v1' => ['switch' => 'android_ssaid_recovery', 'domain' => 'XV2B-DVE-ANDROID-SSAID-V1', 'capped' => false],
+        'windows_hwid_v1' => ['switch' => 'windows_hwid_recovery', 'domain' => 'XV2B-DVE-WINDOWS-HWID-V1', 'capped' => true],
+    ];
     private const DEVICES = 'v2_dt_hw_devices';
+    private const TAKEOVERS = 'v2_dt_hw_takeovers';
+    private const CONFLICTS = 'v2_dt_hw_conflicts';
     private const KEYS = 'v2_dt_hw_keys';
     private const SEATS = 'v2_dt_hw_seats';
     private const CHALLENGES = 'v2_dt_hw_challenges';
@@ -47,7 +56,7 @@ final class DeviceHardwareIdentityService
     public function bind(int $account, array $input): array
     {
         $this->enabled($account);
-        [$site, $secret, $attestor] = $this->settings($input['provider'] ?? null);
+        [$site, $secret, $attestor, $client] = $this->settings($input['provider'] ?? null);
         $required = ['public_key', 'provider', 'challenge_id', 'subject', 'signature'];
         if ($attestor !== null) {
             $required[] = 'attestor_signature';
@@ -62,7 +71,22 @@ final class DeviceHardwareIdentityService
         }
         $attestation = $attestor === null ? null : $this->decode($input['attestor_signature'], 64);
         $signature = $this->decode($input['signature'], 64);
-        return DB::transaction(function () use ($account, $site, $secret, $attestor, $install, $key, $input, $attestation, $signature) {
+        $conflict = null;
+        try {
+            return $this->bindLocked($account, $site, $secret, $attestor, $client, $install, $key, $input, $attestation, $signature, $conflict);
+        } catch (HttpException $e) {
+            // The refused takeover rolled back. Only the admin-visible conflict mark is kept.
+            if ($conflict !== null) {
+                self::markConflict($conflict);
+            }
+            throw $e;
+        }
+    }
+
+    private function bindLocked(int $account, string $site, string $secret, ?string $attestor, ?array $client, string $install,
+        string $key, array $input, ?string $attestation, string $signature, ?string &$conflict): array
+    {
+        return DB::transaction(function () use ($account, $site, $secret, $attestor, $client, $install, $key, $input, $attestation, $signature, &$conflict) {
             $this->lockAccount($account);
             $this->checkScope($site, $secret, true);
             $requests = DB::table(self::CHALLENGES)->where('nonce', $input['challenge_id'])->where('user_id', $account)
@@ -77,8 +101,8 @@ final class DeviceHardwareIdentityService
                 || ($attestor !== null && !sodium_crypto_sign_verify_detached($attestation, $signed, $attestor))) {
                 throw new HttpException(403, 'invalid_hardware_proof');
             }
-            // A client-reported Android ID must never select an independently attested identity.
-            $domain = $attestor === null ? 'XV2B-DVE-ANDROID-SSAID-V1' : 'XV2B-DVE-ID-V1';
+            // A client-reported identifier must never select an attested identity or another platform's identity.
+            $domain = $client !== null ? $client['domain'] : 'XV2B-DVE-ID-V1';
             $device = 'DVE_' . hash_hmac('sha256', implode("\n", [$domain, $site, $request->provider, $input['subject']]), $secret);
             $holder = self::lockKey($install, true);
             if ($holder->device_id !== null && $holder->device_id !== $device) {
@@ -99,7 +123,17 @@ final class DeviceHardwareIdentityService
             if ($replacing) {
                 $this->assertUnusedInstall($install);
             }
-            $this->authorizeSeat($account, $owner, $install, $row->current_install_id, $attestor === null ? $device : null);
+            $this->authorizeSeat($account, $owner, $install, $row->current_install_id, $client !== null ? $device : null);
+            if ($replacing && $client !== null && $client['capped']) {
+                // The DVE row lock above serializes this count against concurrent takeovers.
+                $taken = DB::table(self::TAKEOVERS)->where('device_id', $device)
+                    ->where('taken_at', '>', now()->timestamp - self::takeoverWindow());
+                if ((clone $taken)->distinct()->count('install_id') >= self::takeoverLimit()) {
+                    $conflict = $device;
+                    throw new HttpException(409, 'hardware_identity_conflict');
+                }
+                DB::table(self::TAKEOVERS)->insert(['device_id' => $device, 'install_id' => $install, 'taken_at' => now()->timestamp]);
+            }
             // A cutover consumes the authority of all tickets already issued for this identity.
             // A genuinely later recovery must obtain a fresh challenge after this transition.
             if ($created || $replacing) {
@@ -131,7 +165,23 @@ final class DeviceHardwareIdentityService
         }
         $row = DB::table(self::KEYS . ' as k')->join(self::DEVICES . ' as d', 'd.device_id', '=', 'k.device_id')
             ->where('k.install_id', $install)->first(['d.device_id','d.owner_install_id','d.current_install_id']);
-        return $row ? (array)$row : null;
+        return $row ? self::withConflict((array)$row) : null;
+    }
+
+    /** Takeovers in the current window and any recorded refusal, for admin inspection only. */
+    private static function withConflict(array $identity): array
+    {
+        $conflict = null;
+        $takeovers = 0;
+        if (Schema::hasTable(self::CONFLICTS) && Schema::hasTable(self::TAKEOVERS)) {
+            $row = DB::table(self::CONFLICTS)->where('device_id', $identity['device_id'])->first();
+            $conflict = $row ? ['refusal_count' => (int)$row->refusal_count, 'first_refused_at' => (int)$row->first_refused_at,
+                'last_refused_at' => (int)$row->last_refused_at] : null;
+            $takeovers = DB::table(self::TAKEOVERS)->where('device_id', $identity['device_id'])
+                ->where('taken_at', '>', now()->timestamp - self::takeoverWindow())->distinct()->count('install_id');
+        }
+        return $identity + ['hardware_conflict' => $conflict !== null, 'hardware_conflict_detail' => $conflict,
+            'hardware_takeovers' => $takeovers];
     }
 
     public static function identityForDevice(string $deviceId): ?array
@@ -140,7 +190,19 @@ final class DeviceHardwareIdentityService
             return null;
         }
         $row = DB::table(self::DEVICES)->where('device_id', $deviceId)->first(['device_id','owner_install_id','current_install_id']);
-        return $row ? (array)$row : null;
+        return $row ? self::withConflict((array)$row) : null;
+    }
+
+    private static function markConflict(string $device): void
+    {
+        DB::transaction(function () use ($device) {
+            $now = now()->timestamp;
+            DB::table(self::CONFLICTS)->insertOrIgnore(['device_id' => $device, 'first_refused_at' => $now,
+                'last_refused_at' => $now, 'refusal_count' => 0]);
+            DB::table(self::CONFLICTS)->where('device_id', $device)->lockForUpdate()->first();
+            DB::table(self::CONFLICTS)->where('device_id', $device)
+                ->update(['last_refused_at' => $now, 'refusal_count' => DB::raw('refusal_count + 1')]);
+        }, 3);
     }
 
     /** Called under the account lock by normal pilot challenge/config. The public challenge still signs the presented key. */
@@ -168,7 +230,7 @@ final class DeviceHardwareIdentityService
         return DB::table(self::KEYS)->where('install_id', $install)->lockForUpdate()->first();
     }
 
-    private function authorizeSeat(int $userId, string $owner, string $install, string $previous, ?string $androidDevice): void
+    private function authorizeSeat(int $userId, string $owner, string $install, string $previous, ?string $reportedDevice): void
     {
         $credential = DB::table('v2_dt_credentials')->where('user_id', $userId)->where('install_id', $owner)->lockForUpdate()->first();
         if ($credential && $credential->revoked_at !== null) {
@@ -178,10 +240,10 @@ final class DeviceHardwareIdentityService
             app(LegacyMigrationService::class)->lockAnchor($userId, $credential->binding_device_id);
         }
         $seats = DB::table('v2_user_devices')->where('user_id', $userId);
-        if (!$credential && $androidDevice !== null) {
+        if (!$credential && $reportedDevice !== null) {
             // A reinstall can coincide with the first login to another account. Check all
             // earlier installation keys here, including seats explicitly disabled by that account.
-            $priorInstalls = DB::table(self::KEYS)->where('device_id', $androidDevice)->select(DeviceIdentitySql::column('install_id'));
+            $priorInstalls = DB::table(self::KEYS)->where('device_id', $reportedDevice)->select(DeviceIdentitySql::column('install_id'));
             $seats->where(function ($q) use ($install, $priorInstalls) {
                 $q->whereRaw('device_id = ' . DeviceIdentitySql::parameter(), [$install])->orWhereIn('device_id', $priorInstalls);
             });
@@ -191,7 +253,7 @@ final class DeviceHardwareIdentityService
             $rows = $seats->whereIn('device_id', $ids)->lockForUpdate()->get(['id','device_id','status'])
                 ->filter(static fn($s) => in_array($s->device_id, $ids, true));
         }
-        if ($rows->isEmpty() && !$credential && ($install === $previous || $androidDevice !== null)
+        if ($rows->isEmpty() && !$credential && ($install === $previous || $reportedDevice !== null)
             && !DB::table(self::SEATS)->where('user_id', $userId)->where('owner_install_id', $owner)->exists()) {
             $limit = (int)User::whereKey($userId)->value('device_limit');
             if ($limit <= 0 || UserDevice::getActiveDeviceCount($userId) < $limit) {
@@ -280,18 +342,39 @@ final class DeviceHardwareIdentityService
             throw new HttpException(422, 'hardware_provider_unavailable');
         }
         // An explicitly configured attestor retains its signing requirement even if its
-        // name happens to match the new Android provider.
-        $androidRecovery = $provider === self::ANDROID_SSAID_PROVIDER && !array_key_exists($provider, $providers)
-            && config('device_trust_hardware.android_ssaid_recovery') === true;
-        if (!$androidRecovery && !is_string($providers[$provider] ?? null)) {
+        // name happens to match a client-reported provider.
+        $client = self::CLIENT_REPORTED[$provider] ?? null;
+        if ($client !== null && (array_key_exists($provider, $providers)
+            || config('device_trust_hardware.' . $client['switch']) !== true)) {
+            $client = null;
+        }
+        if ($client === null && !is_string($providers[$provider] ?? null)) {
             throw new HttpException(422, 'hardware_provider_unavailable');
         }
         if (!is_string($site) || !preg_match('/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/D', $site)) {
             throw new HttpException(503, 'hardware_configuration_unavailable');
         }
         $secret = $this->decode(config('device_trust_hardware.id_key'), 32, 503);
-        $attestor = $androidRecovery ? null : $this->decode($providers[$provider], 32, 503);
-        return [$site, $secret, $attestor];
+        $attestor = $client !== null ? null : $this->decode($providers[$provider], 32, 503);
+        if ($client !== null && $client['capped']) {
+            if (self::takeoverLimit() < 1 || self::takeoverWindow() < 1) {
+                throw new HttpException(503, 'hardware_configuration_unavailable');
+            }
+            if (!Schema::hasTable(self::TAKEOVERS) || !Schema::hasTable(self::CONFLICTS)) {
+                throw new HttpException(503, 'hardware_schema_unavailable');
+            }
+        }
+        return [$site, $secret, $attestor, $client];
+    }
+
+    private static function takeoverLimit(): int
+    {
+        return (int)config('device_trust_hardware.windows_hwid_max_takeovers');
+    }
+
+    private static function takeoverWindow(): int
+    {
+        return (int)config('device_trust_hardware.windows_hwid_takeover_window_days') * 86400;
     }
 
     private function checkScope(string $site, string $key, bool $binding = false): void

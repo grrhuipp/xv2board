@@ -160,6 +160,7 @@
         <template x-if="rating"><div>
             <p><strong x-text="'当前等级 '+rating.tier"></strong> <span x-text="' · 最近 '+rating.window_days+' 天'"></span></p>
             <p x-show="rating.device_id" style="overflow-wrap:anywhere" x-text="'已验证设备码 '+(rating.device_id || '')"></p>
+            <p x-show="rating.hardware_conflict" role="alert" x-text="rating.hardware_conflict ? '设备码冲突：近期被 '+rating.hardware_takeovers+' 个不同安装接管，已拒绝 '+rating.hardware_conflict_detail.refusal_count+' 次自动恢复，最近一次 '+new Date(rating.hardware_conflict_detail.last_refused_at*1000).toLocaleString() : ''"></p>
             <p x-text="columns.map(c=>c.name+' '+rating.metrics[c.key]).join('　')"></p>
             <template x-for="tier in tiers" :key="tier"><p>
                 <strong x-text="tier"></strong>

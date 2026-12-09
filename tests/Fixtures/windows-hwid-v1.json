@@ -1,0 +1,24 @@
+{
+  "fixture_version": 1,
+  "notice": "Public TEST vectors for the windows_hwid_v1 client-reported provider. The site key is bytes 0x00..0x1f and must never be deployed.",
+  "provider": "windows_hwid_v1",
+  "site_id": "fixture.example",
+  "subject_rule": "lowercase hex SHA-256 of UTF-8 'XV2B-WINDOWS-HWID-V1' LF site_id LF source ':' value, no trailing newline",
+  "test_site_key_base64": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+  "vectors": [
+    {
+      "source": "smbios",
+      "smbios_uuid": "4c4c4544-0042-3510-8048-b4c04f564433",
+      "value": "4c4c4544-0042-3510-8048-b4c04f564433",
+      "subject": "a6cf9475580544ae4ff6b91fb47768f2e6399dd3e1f8255eb762c2180ba5eff3",
+      "device_id": "DVE_499edb5ade018e702aa73dd1b6dbb4b3160169ad28044eb0ee0395e96c7ff780"
+    },
+    {
+      "source": "ek",
+      "ek_public_blob_utf8": "fixture-ek-public-blob",
+      "value": "02ca0cc4b34daa6b92d084c07f7f0ee8422fcf0450793db8627f36a49a6f2c4e",
+      "subject": "7e45d86a1ee8658f89a3705930e818df27097ef899c60e99671d7bfb3f63fae4",
+      "device_id": "DVE_2ee3e23d92bdf7ec34d4d247a5ca1b10b47f6a69d4105978d2cdfe6d8dd87691"
+    }
+  ]
+}

@@ -331,7 +331,8 @@ class DeviceTrustHandshakeTest extends TestCase
 
     public static function recoveryProviders(): array
     {
-        return ['independent attestor' => ['fixture'], 'Android identifier' => ['android_ssaid_v1']];
+        return ['independent attestor' => ['fixture'], 'Android identifier' => ['android_ssaid_v1'],
+            'Windows identifier' => ['windows_hwid_v1']];
     }
 
     /** @dataProvider recoveryProviders */
@@ -341,9 +342,11 @@ class DeviceTrustHandshakeTest extends TestCase
         require_once database_path('migrations/2026_12_07_000003_create_device_trust_policies.php');
         require_once database_path('migrations/2026_12_07_000006_create_device_trust_hardware.php');
         require_once database_path('migrations/2026_12_07_000007_create_device_trust_source_events.php');
+        require_once database_path('migrations/2026_12_07_000009_create_device_trust_hardware_takeovers.php');
         (new \CreateDeviceTrustPolicies())->up();
         (new \CreateDeviceTrustHardware())->up();
         (new \CreateDeviceTrustSourceEvents())->up();
+        (new \CreateDeviceTrustHardwareTakeovers())->up();
         // This key represents an independent test attestor. This test makes no platform hardware claim.
         $authority = sodium_crypto_sign_keypair();
         $sign = static fn($pair, $message) => base64_encode(sodium_crypto_sign_detached($message, sodium_crypto_sign_secretkey($pair)));
@@ -352,6 +355,7 @@ class DeviceTrustHandshakeTest extends TestCase
             'device_trust_sources.min_overlap_seconds' => 2, 'device_trust_sources.hold_seconds' => 60,
             'device_trust_hardware.enabled' => true, 'device_trust_hardware.site_id' => 'joint-test',
             'device_trust_hardware.id_key' => base64_encode(random_bytes(32)), 'device_trust_hardware.android_ssaid_recovery' => true,
+            'device_trust_hardware.windows_hwid_recovery' => true,
             'device_trust_hardware.providers' => ['fixture' => $pub($authority)]]);
         $policy = app(\App\Services\DeviceTrust\DeviceTrustPolicyService::class);
         $settings = $policy->adminSettings()['settings'];

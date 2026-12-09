@@ -17,6 +17,11 @@ use Tests\TestCase;
 /** The issuer is a synthetic stand-in for a separately operated hardware attestor. No hardware claims are inferred here. */
 final class DeviceTrustHardwareTest extends TestCase
 {
+    /** Public test key: bytes 0x00..0x1f. Never deploy it. */
+    private const FIXTURE_KEY = 'AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=';
+    /** The Android subject fixture from android-ssaid-recovery.md (site fixture.example, identifier 102a). */
+    private const ANDROID_SUBJECT = '0d1544ffa1b2539d9fa5f92966ac0b7409bb039090a74a4b088cb0e4416a1f3f';
+
     private string $issuer;
     private string $url;
     private string $subject;
@@ -40,8 +45,10 @@ final class DeviceTrustHardwareTest extends TestCase
         ]);
         require_once database_path('migrations/2026_12_07_000001_create_device_trust_pilot.php');
         require_once database_path('migrations/2026_12_07_000006_create_device_trust_hardware.php');
+        require_once database_path('migrations/2026_12_07_000009_create_device_trust_hardware_takeovers.php');
         (new \CreateDeviceTrustPilot())->up();
         (new \CreateDeviceTrustHardware())->up();
+        (new \CreateDeviceTrustHardwareTakeovers())->up();
         Schema::create('v2_user', function (Blueprint $t) {
             $t->integer('id')->primary(); $t->string('token'); $t->string('email'); $t->string('uuid');
             foreach (['u','d','banned','speed_limit'] as $field) $t->integer($field)->default(0);
@@ -104,6 +111,26 @@ final class DeviceTrustHardwareTest extends TestCase
     private function androidProof(string $pair, int $user = 1, ?string $subject = null): array
     {
         return $this->proof($pair, $user, $subject, 'android_ssaid_v1', false);
+    }
+
+    private function windowsProof(string $pair, int $user = 1, ?string $subject = null): array
+    {
+        return $this->proof($pair, $user, $subject, 'windows_hwid_v1', false);
+    }
+
+    private function windowsFixture(): array
+    {
+        return json_decode((string)file_get_contents(base_path('tests/Fixtures/windows-hwid-v1.json')), true, 8, JSON_THROW_ON_ERROR);
+    }
+
+    /** Pinned with the service code before the Windows provider existed. Stored Android DVEs must stay byte-identical. */
+    public function test_existing_android_dve_value_is_unchanged(): void
+    {
+        config(['device_trust_hardware.android_ssaid_recovery' => true, 'device_trust_hardware.id_key' => self::FIXTURE_KEY]);
+        $pair = sodium_crypto_sign_keypair();
+        $this->seat(1, $pair);
+        $this->send('hardware/bind', $this->androidProof($pair, 1, self::ANDROID_SUBJECT))->assertOk()
+            ->assertJsonPath('data.device_id', 'DVE_1f93991337cc65a113735cacd92c477efc3948b05c8d8dc8a0c3a0dd3b2ac2a8');
     }
 
     public function test_android_claim_verifies_the_install_signature_and_stays_separate_from_attested_identities(): void
@@ -328,5 +355,157 @@ final class DeviceTrustHardwareTest extends TestCase
         $this->send('hardware/bind',$this->proof($b))->assertStatus(409)->assertJsonPath('code','install_has_separate_history');
         self::assertSame($this->fingerprint($b),DB::table('v2_dt_credentials')->where('user_id',2)->value('install_id'));
         self::assertNull(DeviceHardwareIdentityService::identityForInstall($this->fingerprint($b)));
+    }
+
+    public function test_windows_fixture_subjects_and_dve_values_match_the_shared_contract(): void
+    {
+        $fixture = $this->windowsFixture();
+        self::assertSame(self::FIXTURE_KEY, $fixture['test_site_key_base64']);
+        self::assertSame(['smbios', 'ek'], array_column($fixture['vectors'], 'source'));
+        self::assertSame('a6cf9475580544ae4ff6b91fb47768f2e6399dd3e1f8255eb762c2180ba5eff3', $fixture['vectors'][0]['subject']);
+        self::assertSame('7e45d86a1ee8658f89a3705930e818df27097ef899c60e99671d7bfb3f63fae4', $fixture['vectors'][1]['subject']);
+        config(['device_trust_hardware.windows_hwid_recovery' => true, 'device_trust_hardware.id_key' => self::FIXTURE_KEY]);
+        foreach ($fixture['vectors'] as $i => $vector) {
+            $value = $vector['source'] === 'smbios' ? strtolower($vector['smbios_uuid'])
+                : hash('sha256', $vector['ek_public_blob_utf8']);
+            self::assertSame($vector['value'], $value);
+            $subject = hash('sha256', implode("\n", ['XV2B-WINDOWS-HWID-V1', $fixture['site_id'], $vector['source'] . ':' . $value]));
+            self::assertSame($vector['subject'], $subject);
+            $pair = sodium_crypto_sign_keypair();
+            $this->seat($i + 1, $pair);
+            $this->send('hardware/bind', $this->windowsProof($pair, $i + 1, $subject), $i + 1)->assertOk()
+                ->assertJsonPath('data.state', 'registered')->assertJsonPath('data.device_id', $vector['device_id']);
+        }
+    }
+    public function test_windows_provider_is_unavailable_until_its_own_switch_is_enabled(): void
+    {
+        $pair = sodium_crypto_sign_keypair();
+        $this->seat(1, $pair);
+        $key = ['public_key' => $this->pub($pair), 'provider' => 'windows_hwid_v1'];
+        self::assertFalse(config('device_trust_hardware.windows_hwid_recovery'));
+        $this->send('hardware/challenge', $key)->assertStatus(422)->assertJsonPath('code', 'hardware_provider_unavailable');
+        config(['device_trust_hardware.android_ssaid_recovery' => true]);
+        $this->send('hardware/challenge', $key)->assertStatus(422)->assertJsonPath('code', 'hardware_provider_unavailable');
+        config(['device_trust_hardware.windows_hwid_recovery' => true, 'device_trust_hardware.android_ssaid_recovery' => false]);
+        $proof = $this->windowsProof($pair);
+        $this->send('hardware/challenge', ['provider' => 'android_ssaid_v1'] + $key)->assertStatus(422);
+        config(['device_trust_hardware.windows_hwid_recovery' => false]);
+        $this->send('hardware/bind', $proof)->assertStatus(422)->assertJsonPath('code', 'hardware_provider_unavailable');
+        config(['device_trust_hardware.windows_hwid_recovery' => true, 'device_trust_hardware.enabled' => false]);
+        $this->send('hardware/bind', $proof)->assertNotFound();
+        self::assertSame(0, DB::table('v2_dt_hw_devices')->count());
+        config(['device_trust_hardware.enabled' => true]);
+        $this->send('hardware/bind', $proof)->assertOk()->assertJsonPath('data.state', 'registered');
+    }
+    public function test_windows_identifier_registers_then_recovers_the_full_seat_after_rekey(): void
+    {
+        config(['device_trust_hardware.windows_hwid_recovery' => true]);
+        $old = sodium_crypto_sign_keypair();
+        $new = sodium_crypto_sign_keypair();
+        $this->send('hardware/bind', $this->windowsProof($old))->assertStatus(409)->assertJsonPath('code', 'hardware_new_seat_required');
+        self::assertSame(0, DB::table('v2_dt_hw_devices')->count());
+        $this->seat(1, $old);
+        $device = $this->send('hardware/bind', $this->windowsProof($old))->assertOk()->assertJsonPath('data.state', 'registered')
+            ->json('data.device_id');
+        $this->requestConfig($old)->assertStatus(202);
+        $before = $this->ack();
+        $this->requestConfig($old)->assertOk()->assertJsonPath('data.generation', 1);
+        // The account limit is 1 and its only seat belongs to the old install.
+        $this->send('hardware/bind', $this->windowsProof($new))->assertOk()->assertJsonPath('data.state', 'recovered')
+            ->assertJsonPath('data.device_id', $device)->assertJsonPath('data.install_id', $this->fingerprint($new));
+        $this->send('challenge', ['public_key' => $this->pub($old)])->assertForbidden();
+        $this->requestConfig($new)->assertStatus(202);
+        $after = $this->ack();
+        self::assertCount(1, $after);
+        self::assertSame(2, $after[0]['generation']);
+        self::assertNotSame($before[0]['uuid'], $after[0]['uuid']);
+        $this->requestConfig($new)->assertOk()->assertJsonPath('data.generation', 2);
+        self::assertSame([$this->fingerprint($old)], DB::table('v2_dt_credentials')->distinct()->pluck('install_id')->all());
+        self::assertSame([$this->fingerprint($old)], DB::table('v2_user_devices')->pluck('device_id')->all());
+        $identity = DeviceHardwareIdentityService::identityForDevice($device);
+        self::assertSame($this->fingerprint($new), $identity['current_install_id']);
+        self::assertSame([false, null, 1], [$identity['hardware_conflict'], $identity['hardware_conflict_detail'], $identity['hardware_takeovers']]);
+    }
+    public function test_android_and_windows_identifiers_with_the_same_subject_stay_in_separate_namespaces(): void
+    {
+        config(['device_trust_hardware.android_ssaid_recovery' => true, 'device_trust_hardware.windows_hwid_recovery' => true,
+            'device_trust_hardware.id_key' => self::FIXTURE_KEY]);
+        $subject = $this->windowsFixture()['vectors'][0]['subject'];
+        $phone = sodium_crypto_sign_keypair();
+        $pc = sodium_crypto_sign_keypair();
+        $this->seat(1, $phone);
+        $this->seat(2, $pc);
+        $android = $this->send('hardware/bind', $this->androidProof($phone, 1, $subject))->assertOk()->json('data.device_id');
+        $windows = $this->send('hardware/bind', $this->windowsProof($pc, 2, $subject), 2)->assertOk()
+            ->assertJsonPath('data.state', 'registered')->json('data.device_id');
+        self::assertSame('DVE_bc542784f55aac172ef2fc1f81a395fb07a2c575cab7bb37857eec25d3ba5018', $android);
+        self::assertSame($this->windowsFixture()['vectors'][0]['device_id'], $windows);
+        // A Windows claim cannot take over the Android DVE, nor the reverse.
+        $this->send('hardware/bind', $this->windowsProof($phone, 1, $subject))->assertStatus(409)->assertJsonPath('code', 'install_already_associated');
+        $this->send('hardware/bind', $this->androidProof($pc, 2, $subject), 2)->assertStatus(409)->assertJsonPath('code', 'install_already_associated');
+        self::assertSame(0, DB::table('v2_dt_hw_takeovers')->count());
+        self::assertSame(2, DB::table('v2_dt_hw_devices')->count());
+    }
+    public function test_windows_takeover_cap_refuses_without_rotation_and_marks_the_conflict(): void
+    {
+        config(['device_trust_hardware.windows_hwid_recovery' => true]);
+        $old = sodium_crypto_sign_keypair();
+        $this->seat(1, $old);
+        $device = $this->send('hardware/bind', $this->windowsProof($old))->assertOk()->json('data.device_id');
+        $this->requestConfig($old)->assertStatus(202);
+        $this->ack();
+        $holder = null;
+        foreach ([1, 2, 3] as $n) {
+            $holder = sodium_crypto_sign_keypair();
+            $this->send('hardware/bind', $this->windowsProof($holder))->assertOk()->assertJsonPath('data.state', 'recovered');
+            Carbon::setTestNow(Carbon::now()->addHour());
+        }
+        $state = fn() => json_encode([DB::table('v2_dt_credentials')->orderBy('id')->get(['id', 'generation', 'protocol_secret', 'updated_at']),
+            DB::table('v2_dt_hw_devices')->get(), DB::table('v2_dt_hw_keys')->orderBy('install_id')->get(),
+            DB::table('v2_dt_hw_seats')->get(), DB::table('v2_dt_node_grants')->orderBy('credential_id')->orderBy('generation')->get()]);
+        $before = $state();
+        self::assertSame(4, (int)DB::table('v2_dt_credentials')->value('generation'));
+        $fourth = sodium_crypto_sign_keypair();
+        foreach ([1, 2] as $refusal) {
+            $this->send('hardware/bind', $this->windowsProof($fourth))->assertStatus(409)->assertJsonPath('code', 'hardware_identity_conflict');
+            self::assertSame($before, $state());
+            self::assertSame(3, DB::table('v2_dt_hw_takeovers')->count());
+            self::assertSame($refusal, (int)DB::table('v2_dt_hw_conflicts')->where('device_id', $device)->value('refusal_count'));
+        }
+        self::assertNull(DeviceHardwareIdentityService::identityForInstall($this->fingerprint($fourth)));
+        $identity = DeviceHardwareIdentityService::identityForInstall($this->fingerprint($holder));
+        self::assertSame([$device, true, 3, 2], [$identity['device_id'], $identity['hardware_conflict'],
+            $identity['hardware_takeovers'], $identity['hardware_conflict_detail']['refusal_count']]);
+        // The current holder keeps working. The refused install stays free to log in as a new device.
+        $this->requestConfig($holder)->assertStatus(202);
+        self::assertSame(4, $this->ack()[0]['generation']);
+        $this->requestConfig($holder)->assertOk()->assertJsonPath('data.generation', 4);
+        // Once the first takeover leaves the trailing window, one more takeover is accepted. The mark stays for review.
+        Carbon::setTestNow(Carbon::now()->addDays(7)->subHours(3)->addSecond());
+        $this->send('hardware/bind', $this->windowsProof($fourth))->assertOk()->assertJsonPath('data.state', 'recovered');
+        $identity = DeviceHardwareIdentityService::identityForDevice($device);
+        self::assertSame([true, 3, 2], [$identity['hardware_conflict'], $identity['hardware_takeovers'],
+            $identity['hardware_conflict_detail']['refusal_count']]);
+        $this->send('hardware/bind', $this->windowsProof(sodium_crypto_sign_keypair()))->assertStatus(409)
+            ->assertJsonPath('code', 'hardware_identity_conflict');
+    }
+    public function test_android_takeovers_are_not_capped_and_a_same_named_attestor_keeps_dual_signatures(): void
+    {
+        config(['device_trust_hardware.android_ssaid_recovery' => true, 'device_trust_hardware.windows_hwid_recovery' => true]);
+        $first = sodium_crypto_sign_keypair();
+        $this->seat(1, $first);
+        $this->send('hardware/bind', $this->androidProof($first))->assertOk();
+        foreach (range(1, 4) as $n) {
+            $this->send('hardware/bind', $this->androidProof(sodium_crypto_sign_keypair()))->assertOk()->assertJsonPath('data.state', 'recovered');
+        }
+        self::assertSame(0, DB::table('v2_dt_hw_takeovers')->count());
+
+        $pc = sodium_crypto_sign_keypair();
+        $this->seat(2, $pc);
+        config(['device_trust_hardware.providers' => ['windows_hwid_v1' => $this->pub($this->issuer)]]);
+        $this->send('hardware/bind', $this->windowsProof($pc, 2), 2)->assertStatus(422)->assertJsonPath('code', 'invalid_hardware_fields');
+        $attested = $this->send('hardware/bind', $this->proof($pc, 2, null, 'windows_hwid_v1'), 2)->assertOk()->json('data.device_id');
+        $secret = base64_decode(config('device_trust_hardware.id_key'), true);
+        self::assertSame('DVE_' . hash_hmac('sha256', "XV2B-DVE-ID-V1\nfixture.example\nwindows_hwid_v1\n" . $this->subject, $secret), $attested);
     }
 }

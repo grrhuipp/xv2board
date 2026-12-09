@@ -283,9 +283,11 @@ final class DeviceTrustRatingTest extends TestCase
         require_once database_path('migrations/2026_12_07_000005_create_device_trust_restrictions.php');
         require_once database_path('migrations/2026_12_07_000006_create_device_trust_hardware.php');
         require_once database_path('migrations/2026_12_07_000007_create_device_trust_source_events.php');
+        require_once database_path('migrations/2026_12_07_000009_create_device_trust_hardware_takeovers.php');
         (new \CreateDeviceTrustRestrictions())->up();
         (new \CreateDeviceTrustHardware())->up();
         (new \CreateDeviceTrustSourceEvents())->up();
+        (new \CreateDeviceTrustHardwareTakeovers())->up();
         config(['device_trust.enabled' => true, 'device_trust_sources.enabled' => true,
             'device_trust.legacy_migration' => true, 'device_trust.test_user_ids' => [1],
             'device_trust.legacy_history_days' => 15, 'device_trust.legacy_history_ceiling' => 3]);
@@ -322,6 +324,17 @@ final class DeviceTrustRatingTest extends TestCase
                 ->assertJsonPath('data.legacy_days.L1', 1)->assertJsonPath('data.tier', 'L1');
         }
         $read('DVE_' . $other)->assertNotFound();
+        $read($device)->assertJsonPath('data.hardware_conflict', false)->assertJsonPath('data.hardware_conflict_detail', null)
+            ->assertJsonPath('data.hardware_takeovers', 0);
+        DB::table('v2_dt_hw_takeovers')->insert(['device_id' => $device, 'install_id' => $recovered, 'taken_at' => now()->timestamp - 60]);
+        DB::table('v2_dt_hw_conflicts')->insert(['device_id' => $device, 'first_refused_at' => now()->timestamp - 30,
+            'last_refused_at' => now()->timestamp - 10, 'refusal_count' => 2]);
+        foreach ([$device, $recovered] as $key) {
+            $read($key)->assertJsonPath('data.hardware_conflict', true)->assertJsonPath('data.hardware_takeovers', 1)
+                ->assertJsonPath('data.hardware_conflict_detail.refusal_count', 2)
+                ->assertJsonPath('data.hardware_conflict_detail.last_refused_at', now()->timestamp - 10);
+        }
+        $read($other)->assertJsonPath('data.hardware_conflict', false)->assertJsonPath('data.device_id', null);
 
         $incident = ['install_id' => $this->install, 'credential_id' => 1, 'region_a' => 'CN-BJ', 'region_b' => 'CN-GD',
             'started_at' => $now - 15, 'overlap_seconds' => 10];

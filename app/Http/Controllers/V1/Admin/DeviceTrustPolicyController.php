@@ -138,6 +138,9 @@ final class DeviceTrustPolicyController extends Controller
         $owner = $device['owner_install_id'] ?? $install;
         return ['install_id' => $owner,
             'lookup_id' => $install, 'device_id' => $device['device_id'] ?? null,
+            'hardware_conflict' => $device['hardware_conflict'] ?? false,
+            'hardware_conflict_detail' => $device['hardware_conflict_detail'] ?? null,
+            'hardware_takeovers' => $device['hardware_takeovers'] ?? 0,
             'source_incidents' => $sources->recentIncidents($owner),
         ];
     }
